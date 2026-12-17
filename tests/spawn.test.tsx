@@ -93,7 +93,7 @@ test('ระดับกำหนด model: Plan→ละเอียด, genera
   await $.agent.spawn(spawnArgs('general-purpose', 'write the onboarding document'))
   await $.agent.spawn(spawnArgs('Explore', 'ค้นหา route ทั้งหมด'))
   await $.agent.spawn(spawnArgs('subagent-control:hardest', 'ออกแบบหน้า checkout'))
-  expect(models).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'])
+  expect(models).toEqual(['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5'])
   expect((await ui.find({ type: 'Text', text: /ออกแบบ API/ }))?.text).toContain('ออกแบบ API')
 
   // ปุ่ม icon: กดกาง เลือก แล้วหุบเอง
@@ -177,6 +177,81 @@ test('Remote control: เปิดแล้วได้ลิงก์, ปิ�
   await ui.unmount()
 })
 
+test('Remote control: session ที่แอปเปิดไว้แล้ว สวิตช์ต้องขึ้นว่าเปิด กดปิดได้ และไม่เปิดซ้ำ', async ($, on) => {
+  let state = 'on'
+  let refuse = false
+  let spawned = 0
+  const calls: string[] = []
+  on('mcp.call', (_, e) => {
+    calls.push(e.tool)
+    if (e.tool === 'set_remote_control') {
+      if (refuse) return { value: { content: [{ type: 'text', text: 'locked' }], isError: true } } as never
+      state = 'off'
+    }
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ remoteControlState: state }) }], isError: false } } as never
+  })
+  on('process.spawn', async function* () {
+    spawned++
+    return { value: { code: 0, signal: null } } as never
+  })
+  on('clock.now', () => ({ value: Date.now() }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const name = async () => nameOf(await ui.find({ type: 'Button', key: 'remote' }))
+
+  await ui.press({ key: 'settings' })
+  expect(await name()).toBe('ปิด Remote control')
+
+  refuse = true
+  await ui.press({ key: 'remote' })
+  expect(await name()).toBe('ปิด Remote control')
+  expect((await ui.find({ type: 'Text', text: /ปิดไม่ได้/ }))?.text).toContain('locked')
+
+  refuse = false
+  await ui.press({ key: 'remote' })
+  expect(await name()).toBe('เปิด Remote control')
+  expect(calls).toContain('set_remote_control')
+
+  // แอปเปิดทีหลังโดยแผงยังไม่รู้: กดเปิดต้องไม่แตก process ซ้อน
+  state = 'connecting'
+  await ui.press({ key: 'remote' })
+  expect(await name()).toBe('ปิด Remote control')
+  expect(spawned).toBe(0)
+  await ui.unmount()
+})
+
+test('เลื่อนแผง: ใช้ภาพเดิม ไม่วาดใหม่จนกว่าข้อมูลหรือความกว้างเปลี่ยน และปุ่มยังกดได้', async ($, on) => {
+  mock.store(on)
+  on('agent.register', () => ({ value: undefined }) as never)
+  let draws = 0 // แผงอ่านนาฬิกาหนึ่งครั้งทุกครั้งที่วาดจริง
+  on('clock.now', () => {
+    draws++
+    return { value: Date.now() }
+  })
+  on('agent.spawn', (_, e) => ({ model: e.model ?? 'x', agentId: 'a1' }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await $.agent.spawn(spawnArgs('Explore', 'ค้นไฟล์แรก'))
+  await ui.redraw()
+  const at = (offset: number, bodyColumns = 48) => ui.redraw({ ...PANE.props, bodyColumns, scroll: { offset, bodyRows: 60 } })
+
+  const first = draws
+  for (const offset of [6, 18, 27, 0]) await at(offset)
+  expect(draws).toBe(first)
+
+  await at(0, 60)
+  expect(draws).toBe(first + 1)
+
+  await ui.press({ key: 'master' })
+  expect(nameOf(await ui.find({ type: 'Button', key: 'master' }))).toContain('เปิด sub-agents')
+  // ค่าที่เคยถูกเขียนแล้วก็ต้องเทียบได้ว่าไม่เปลี่ยน
+  await at(3, 60)
+  const settled = draws
+  for (const offset of [9, 20]) await at(offset, 60)
+  expect(draws).toBe(settled)
+  await ui.press({ key: 'settings' })
+  expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
+  await ui.unmount()
+})
+
 test('คำอธิบาย Agent tool มีคำสั่งให้ใช้ sub-agent ตอนเปิด', async ($, on) => {
   on('tool.describe', (_, e) => ({ description: e.description }))
   mock.store(on)
@@ -233,27 +308,60 @@ const BAND = {
   },
 } as const
 
-test('ปุ่มซ่อนแถบเหนือช่องพิมพ์ และแสดงคืนจากแผง', async ($, on) => {
+test('แถบเหนือช่องพิมพ์: เส้นเดียวแบ่งตาม model นับเฉพาะ session นี้', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  on('session.usage', () => ({ value: { startedAt: now - 1000, rateLimits: [], context: { window: 0 } } }) as never)
+  const old = { agentId: 'old', role: 'light', type: 'x', description: 'งานเก่า', model: 'claude-haiku-5-5', status: 'done', startedAt: now - 60_000, input: 9_000_000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, durationMs: 1 }
+  await started($, on, {}, { 'runs-2': [old] })
+  const turn = (model: string, input_tokens: number, agentId?: string) =>
+    $.turn.complete({ agentId, reason: 'answer', answer: 'ok', durationMs: 1, usage: { model, input_tokens, output_tokens: 0 } } as never)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...BAND, surface } as never)
+    if (surface === 'terminal') {
+      // ยังไม่มี token = ไม่มีเส้นเปล่า
+      expect(await ui.find({ type: 'Text', text: /session นี้/ })).toBeUndefined()
+      await turn('claude-opus-5-5', 990_000)
+      await $.agent.spawn(spawnArgs('subagent-control:standard', 'alpha parser'))
+      await turn('claude-sonnet-5-5', 10_000, 'a1')
+      const cells = (await ui.findAll({ type: 'Text', text: /^█+$/ })).map(t => t.text.length)
+      expect(cells.reduce((a, b) => a + b, 0)).toBe(80)
+      expect(cells.at(-1)).toBeGreaterThan(0)
+    } else {
+      expect((await ui.findAll({ type: 'Svg' })).some(s => String(s.props.alt).includes('Opus 5.5 990k, Sonnet 5.5 10k'))).toBe(true)
+    }
+    expect((await ui.find({ type: 'Text', text: /session นี้/ }))?.text).toContain('1.0M')
+    expect(await ui.find({ type: 'Text', text: /Opus 5\.5 990k/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Sonnet 5\.5 10k/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /Haiku/ })).toBeUndefined()
+    await ui.unmount()
+  }
+})
+
+test('แถบเหนือช่องพิมพ์: ไม่มีสวิตช์และปุ่มซ่อน, ซ่อน/แสดงได้จากแผง', async ($, on) => {
   // engine วาดแถบว่างเมื่อ mod ส่งต่อ
   on('ui.render', ($, e) => {
     const { Box } = $.ui.resolve(e)
     return <Box />
   })
-  on('ui.toast', () => ({ value: undefined }) as never)
   mock.store(on)
   on('agent.register', () => ({ value: undefined }) as never)
   on('clock.now', () => ({ value: Date.now() }))
 
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
-  expect(await band.find({ type: 'Button', key: 'band:toggle' })).toBeDefined()
-  await band.press({ key: 'band:hide' })
-  expect(await band.find({ type: 'Button', key: 'band:toggle' })).toBeUndefined()
+  const status = () => band.find({ type: 'Text', text: /ใช้งานอยู่/ })
+  expect(await status()).toBeDefined()
+  // เหลือปุ่มเดียว คือเปิดแผงตอนแผงปิดอยู่
+  expect((await band.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['band:pane'])
 
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await pane.press({ key: 'settings' })
+  await pane.press({ key: 'bandToggle' })
+  expect(await status()).toBeUndefined()
   expect(nameOf(await pane.find({ type: 'Button', key: 'bandToggle' }))).toContain('แสดงแถบ')
   await pane.press({ key: 'bandToggle' })
-  expect(await band.find({ type: 'Button', key: 'band:toggle' })).toBeDefined()
+  expect(await status()).toBeDefined()
   await pane.unmount()
   await band.unmount()
 })
@@ -451,9 +559,9 @@ test('กันงานซ้ำ: งานรีวิวไม่บล็อ
 })
 
 /** session ที่เริ่มแล้ว มีค่าตั้งตามที่ให้; คืนรายการ model ที่ spawn ได้จริง */
-async function started($: Engine, on: On, config: Partial<Config>) {
+async function started($: Engine, on: On, config: Partial<Config>, data: Record<string, unknown> = {}) {
   const models: (string | undefined)[] = []
-  const store = sharedStore(on, { 'config-2': config })
+  const store = sharedStore(on, { 'config-2': config, ...data })
   on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
   on('agent.register', () => ({ value: undefined }) as never)
   on('command.register', () => ({ value: undefined }) as never)

@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Color, Elements, EngineInterface, Register, TurnUsage } from 'claude-code'
+import type { Color, Elements, EngineInterface, Register, RenderElement, TurnUsage } from 'claude-code'
 
 import type {
   Config,
@@ -28,18 +28,21 @@ import {
   PICKED,
   RING,
   RINGS_PX,
+  STACK_H,
   barSvg,
   checkSvg,
   claudeSvg,
   effortIcon,
   modelLook,
   ringsSvg,
+  splitWidth,
+  stackSvg,
   switchSvg,
 } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.1.20'
+const VERSION = '0.1.21'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -77,7 +80,7 @@ const ROLES: RoleDef[] = [
       'Hardest tier, any kind of work: problems that resisted a lower tier, very subtle logic, or the most demanding design or analysis. A reserve: use only when the task clearly needs it.',
     when: 'a problem a lower tier already failed at, or one that is clearly exceptional. A reserve, not a default',
     prompt: 'This task is exceptionally hard. Find and confirm the real cause or core difficulty before you commit to an approach.',
-    defaults: { enabled: true, model: 'claude-fable-5-2', effort: 'high' },
+    defaults: { enabled: true, model: 'claude-opus-5-5', effort: 'max' },
   },
   {
     id: 'complex',
@@ -336,6 +339,19 @@ function addModelUsage(list: ModelDay[], at: number, u: TurnUsage): ModelDay[] {
   if (list.some(d => d.at === at && d.model === model)) return list.map(d => (d.at === at && d.model === model ? add(d) : d))
   return [...list, add({ at, model, ...NO_TOKENS, turns: 0 })]
 }
+/** token แยกตาม model: thread หลัก (days) + sub-agents (runs) เรียงมากไปน้อย */
+function tokensByModel(days: ModelDay[], runs: Run[]): [string, { main: number; sub: number }][] {
+  const byModel = new Map<string, { main: number; sub: number }>()
+  const slot = (m: string) => {
+    const k = modelName(m)
+    const g = byModel.get(k) ?? { main: 0, sub: 0 }
+    byModel.set(k, g)
+    return g
+  }
+  for (const d of days) slot(d.model).main += sumTok(d)
+  for (const r of runs) slot(r.model).sub += totalTok(r)
+  return [...byModel.entries()].sort((x, y) => y[1].main + y[1].sub - (x[1].main + x[1].sub))
+}
 /** เวลาที่รอบปัจจุบันเริ่ม: งานที่ถูกเรียกให้ทำต่อนับจากตอนทำต่อ */
 const roundStart = (r: Run) => r.resumedAt ?? r.startedAt
 const isLive = (r: Run, now: number) => r.status === 'running' && now - roundStart(r) < STALE_MS
@@ -390,14 +406,6 @@ async function setConfig($: EngineInterface, patch: ConfigPatch) {
     // engine ที่ไม่รองรับ: คำอธิบายใหม่มีผลใน session ถัดไป
   }
   return v
-}
-async function hideBand($: EngineInterface) {
-  await setConfig($, { bandHidden: true })
-  try {
-    $.ui.toast('ซ่อนแถบ sub-agents แล้ว · แสดงคืนได้ที่แผง > ตั้งค่า หรือพิมพ์ /subagents band')
-  } catch {
-    // surface ที่ไม่มี toast
-  }
 }
 async function setRole($: EngineInterface, id: RoleId, patch: Partial<RoleRule>) {
   const v = await setConfig($, { roles: { [id]: patch } })
@@ -500,8 +508,37 @@ async function closePane($: EngineInterface) {
 /** child ของ `claude remote-control`; อยู่ได้เท่าที่ module นี้ยังโหลดอยู่ */
 let remoteChild: { return: (v: never) => unknown } | undefined
 
-async function startRemote($: EngineInterface) {
+const APP_SESSIONS = 'ccd_session_mgmt'
+/** เรียกแอป desktop เรื่อง session นี้; undefined = ไม่มีแอป (terminal) หรือแอปไม่ตอบ */
+async function callApp($: EngineInterface, tool: string, args: Record<string, unknown> = {}) {
+  try {
+    const { content, isError } = await $.mcp.call(APP_SESSIONS, tool, { session_id: 'self', ...args })
+    return { isError, text: content.map(c => (c.type === 'text' ? String(c.text) : '')).join('') }
+  } catch {
+    return undefined
+  }
+}
+/** ให้สวิตช์ตรงกับ Remote Control ที่เปิดจากแอปเอง ซึ่ง mod ไม่ได้รับแจ้งเมื่อเปลี่ยน */
+async function syncRemote($: EngineInterface) {
   if (remoteChild) return
+  const res = await callApp($, 'get_session')
+  if (!res || res.isError) return
+  let state: unknown
+  try {
+    state = (JSON.parse(res.text) as { remoteControlState?: unknown }).remoteControlState
+  } catch {
+    return
+  }
+  const status = state === 'on' ? 'on' : state === 'connecting' ? 'starting' : 'off'
+  const now = await read($, remoteAtom)
+  // เขียนเฉพาะตอนเปลี่ยน: ทุกครั้งที่เขียน แผงจะวาดใหม่
+  if (remoteChild || (status === 'off' ? !now.isApp : now.isApp && now.status === status)) return
+  await update($, remoteAtom, (): RemoteState => (status === 'off' ? { status } : { status, isApp: true }))
+}
+
+async function startRemote($: EngineInterface) {
+  await syncRemote($)
+  if (remoteChild || (await read($, remoteAtom)).isApp) return
   const child = $.process.spawn({ argv: ['claude', 'remote-control'] })
   child.result?.catch(() => undefined) // ปิดกลางทาง = reject เสมอ ไม่ใช่ความผิดพลาด
   remoteChild = child as unknown as typeof remoteChild
@@ -531,6 +568,15 @@ async function startRemote($: EngineInterface) {
   })()
 }
 async function stopRemote($: EngineInterface) {
+  if ((await read($, remoteAtom)).isApp) {
+    const res = await callApp($, 'set_remote_control', { enabled: false })
+    if (!res || res.isError) {
+      await update($, remoteAtom, r => ({ ...r, detail: (res?.text || 'แอปไม่ตอบ').slice(0, 200) }))
+      return
+    }
+    await update($, remoteAtom, (): RemoteState => ({ status: 'off' }))
+    return
+  }
   const child = remoteChild
   remoteChild = undefined
   await update($, remoteAtom, (): RemoteState => ({ status: 'off' }))
@@ -582,6 +628,9 @@ function widgets(els: Elements[keyof Elements], surface: string) {
 }
 
 export const register: Register = on => {
+  let scrolledAt = 0
+  let drawn: { key: string; tree: RenderElement } | undefined
+
   on('session.start', async ($, e, next) => {
     const cfg = parseConfig(await $.store.get('config-2'))
     await update($, configAtom, () => cfg)
@@ -610,7 +659,14 @@ export const register: Register = on => {
     $.clock.every(1000, () => {
       void (async () => {
         const at = await $.clock.now()
+        // กำลังเลื่อนแผงอยู่: รอก่อน วาดใหม่ตอนนี้หน้าจะเด้ง
+        if (at - scrolledAt < 1000) return
         if ((await read($, runsAtom)).some(r => isLive(r, at))) await update($, tickAtom, () => at)
+      })()
+    })
+    $.clock.every(5000, () => {
+      void (async () => {
+        if ((await read($, paneOpenAtom)) && (await read($, tabAtom)) === 'settings') await syncRemote($)
       })()
     })
     let notice = ''
@@ -668,6 +724,11 @@ export const register: Register = on => {
   // ปิดแผงจากปุ่มปิดของแอป ก็ให้สถานะตรงกัน
   on('ui.close', { id: PANE }, async ($, e, next) => {
     await update($, paneOpenAtom, () => false)
+    return next(e)
+  })
+
+  on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
+    scrolledAt = await $.clock.now()
     return next(e)
   })
 
@@ -849,33 +910,58 @@ export const register: Register = on => {
     if (cfg.bandHidden) return next(e)
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
-    const { canIcon, switchBtn } = widgets(els, e.surface)
+    const { Svg, svg } = widgets(els, e.surface)
     const usage = await read($, usageAtom)
     const paneOpen = await read($, paneOpenAtom)
     const five = freshLimits(usage.limits, await $.clock.now()).find(l => l.kind === 'five_hour')
+    // ยังไม่รู้เวลาเริ่ม session = ยังแยกงานเก่าในประวัติออกไม่ได้ จึงไม่นับ sub-agents
+    const runs = usage.startedAt > 0 ? (await read($, runsAtom)).filter(r => r.startedAt >= usage.startedAt) : []
+    const models = tokensByModel(await read($, sessionModelsAtom), runs)
+      .map(([name, g]) => ({ name, value: g.main + g.sub, color: modelLook(name).grad[0] as Color }))
+      .filter(m => m.value > 0)
+    const label = (m: { name: string; value: number }) => `${m.name} ${fmtTok(m.value)}`
+    const cells = splitWidth(models.map(m => m.value), e.props.bodyColumns, 1)
+    const modelBar = models.length > 0 && (
+      <Box flexDirection="column" gap={Svg ? 1 : 0}>
+        {Svg ? (
+          svg(stackSvg(models), models.map(label).join(', '), undefined, STACK_H)
+        ) : (
+          <Box flexDirection="row">
+            {models.map((m, i) => (
+              <Text key={`cell:${m.name}`} color={m.color}>
+                {'█'.repeat(cells[i]!)}
+              </Text>
+            ))}
+          </Box>
+        )}
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          <Text dimColor>session นี้ {fmtTok(models.reduce((n, m) => n + m.value, 0))} tokens</Text>
+          {models.map(m => (
+            <Text key={`model:${m.name}`}>
+              <Text color={m.color}>● </Text>
+              {label(m)}
+            </Text>
+          ))}
+        </Box>
+      </Box>
+    )
     return (
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
-        <Text>
-          {canIcon ? null : <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>}
-          <Text bold>sub-agents</Text>
-          {canIcon ? null : <Text dimColor> · {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>}
-          {five ? <Text dimColor> · usage 5 ชม. {Math.round(five.percent)}%</Text> : null}
-        </Text>
-        {/* ขวา: สวิตช์ แล้วปุ่มแสดงผล; ปุ่มซ่อนแถบอยู่ขวาสุดคนเดียว */}
-        <Box flexDirection="row" gap={1} alignItems="center">
-          {switchBtn('band:toggle', cfg.enabled ? 'on' : 'off', cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () =>
-            setConfig($, { enabled: !cfg.enabled }),
-          )}
+      <Box flexDirection="column" gap={Svg ? 1 : 0}>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
+          <Text>
+            <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>
+            <Text bold>sub-agents</Text>
+            <Text dimColor> · {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>
+            {five ? <Text dimColor> · usage 5 ชม. {Math.round(five.percent)}%</Text> : null}
+          </Text>
           {/* แผงเปิดอยู่ = ไม่ต้องมีปุ่ม (ปิดได้จากปุ่มปิดของแผงเอง); ปิดอยู่ถึงแสดงปุ่มเปิด */}
           {!paneOpen && (
             <Button key="band:pane" variant="primary" onPress={() => openPane($)}>
               แสดงแผง
             </Button>
           )}
-          <Button key="band:hide" plain dimColor onPress={() => hideBand($)}>
-            ✕
-          </Button>
         </Box>
+        {modelBar}
       </Box>
     )
   })
@@ -900,9 +986,13 @@ export const register: Register = on => {
     const storedDays = await read($, modelUsageAtom)
     const sessionDays = await read($, sessionModelsAtom)
     const mainDays = range === 'session' ? sessionDays : storedDays
-    await read($, tickAtom)
-    const now = await $.clock.now()
+    const tick = await read($, tickAtom)
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
+    // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
+    // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
+    const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, remote, range, notice, deduped, storedDays, sessionDays, tick])
+    if (drawn?.key === key) return drawn.tree
+    const now = await $.clock.now()
     const barW = Math.max(8, Math.min(20, cols - 26))
     const live = runs.filter(r => isLive(r, now))
 
@@ -1026,7 +1116,10 @@ export const register: Register = on => {
             {switchBtn('master', cfg.enabled ? 'on' : 'off', cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () =>
               setConfig($, { enabled: !cfg.enabled }),
             )}
-            {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, () => update($, tabAtom, (): Tab => 'settings'))}
+            {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, async () => {
+              await update($, tabAtom, (): Tab => 'settings')
+              await syncRemote($)
+            })}
           </Box>
         </Box>
         {deduped > 0 && <Text {...dimP}>กันงานซ้ำแล้ว {deduped} ครั้งใน session นี้</Text>}
@@ -1064,16 +1157,7 @@ export const register: Register = on => {
       const recent = [...todays].reverse().slice(0, 15)
 
       // token แยกตามโมเดล: thread หลัก (เก็บรายวัน) + sub-agents (จาก runs)
-      const byModel = new Map<string, { main: number; sub: number }>()
-      const slot = (m: string) => {
-        const k = modelName(m)
-        const g = byModel.get(k) ?? { main: 0, sub: 0 }
-        byModel.set(k, g)
-        return g
-      }
-      for (const d of mainDays) if (range === 'session' || d.at + DAY_MS > from) slot(d.model).main += sumTok(d)
-      for (const r of counted) slot(r.model).sub += totalTok(r)
-      const modelRows = [...byModel.entries()].sort((x, y) => y[1].main + y[1].sub - (x[1].main + x[1].sub))
+      const modelRows = tokensByModel(mainDays.filter(d => range === 'session' || d.at + DAY_MS > from), counted)
       const maxModelTok = Math.max(1, ...modelRows.map(([, g]) => g.main + g.sub))
       return { counted, roleRows, maxTok, todayCount: todays.length, recent, modelRows, maxModelTok }
     })()
@@ -1240,7 +1324,9 @@ export const register: Register = on => {
           heading(
             'Remote control',
             remote.status === 'on'
-              ? 'เปิดอยู่ในโฟลเดอร์นี้ · หยุดเองเมื่อปิด session'
+              ? remote.isApp
+                ? 'เปิดอยู่สำหรับ session นี้ (เปิดจากแอป)'
+                : 'เปิดอยู่ในโฟลเดอร์นี้ · หยุดเองเมื่อปิด session'
               : remote.status === 'starting'
                 ? 'กำลังเปิด…'
                 : 'เริ่มงานบนเครื่องนี้จากมือถือหรือ claude.ai/code',
@@ -1249,6 +1335,7 @@ export const register: Register = on => {
           ),
           remote.url ? <Link href={remote.url} label="เปิดลิงก์" /> : null,
           remote.status === 'error' ? <Text color="error">เปิดไม่ได้: {remote.detail}</Text> : null,
+          remote.isApp && remote.detail ? <Text color="error">ปิดไม่ได้: {remote.detail}</Text> : null,
         ])}
 
         {card('card:roles', [
@@ -1394,11 +1481,13 @@ export const register: Register = on => {
       </Box>
     )
 
-    return (
+    const tree = (
       <Box flexDirection="column" {...(rich ? { width: '100%' as const } : { paddingX: 1 })}>
         {tab === 'settings' ? settingsHead : status}
         {tab === 'settings' ? settingsPage() : mainPage()}
       </Box>
     )
+    drawn = { key, tree }
+    return tree
   })
 }

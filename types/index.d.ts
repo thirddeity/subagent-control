@@ -5,7 +5,8 @@ export type HistoryRange = 'session' | 'today' | 'week' | 'all'
 export type RoleId = 'hardest' | 'complex' | 'careful' | 'standard' | 'light'
 /** ตัวเลือก icon ที่กางอยู่ในหน้าตั้งค่า */
 export type Picker = '' | `${'model' | 'effort'}:${RoleId}`
-export type RemoteState = { status: 'off' | 'starting' | 'on' | 'error'; url?: string; detail?: string }
+/** isApp = Remote Control ของ session นี้ที่แอป Claude เปิดเอง ไม่ใช่ process ที่แผงเปิด */
+export type RemoteState = { status: 'off' | 'starting' | 'on' | 'error'; url?: string; detail?: string; isApp?: boolean }
 export type ModelChoice =
   | 'claude-opus-5-5'
   | 'claude-sonnet-5-5'

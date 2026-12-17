@@ -100,6 +100,27 @@ export function barSvg(pct: number, w: number, [c1, c2]: [string, string]): stri
   return `<svg ${XMLNS} width="${w}" height="${BAR_H}" viewBox="0 0 ${w} ${BAR_H}" preserveAspectRatio="none"><defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs><rect y="${BAR_Y}" width="${w}" height="8" rx="4" fill="${TRACK}"/>${fill ? `<rect y="${BAR_Y}" width="${fill.toFixed(1)}" height="8" rx="4" fill="url(#g)"/>` : ''}</svg>`
 }
 
+/** แบ่งความกว้างตามสัดส่วน (เรียงมากไปน้อย); ส่วนเล็กได้อย่างน้อย min ให้ยังเห็น ส่วนใหญ่สุดรับที่เหลือ */
+export function splitWidth(values: number[], width: number, min: number): number[] {
+  const total = values.reduce((a, b) => a + b, 0)
+  const rest = values.slice(1).map(v => Math.max(min, Math.round((v / total) * width)))
+  return [width - rest.reduce((a, b) => a + b, 0), ...rest]
+}
+
+export const STACK_H = 8
+/** เส้นเดียวแบ่งสีตามส่วน; วาดกว้างไว้แล้วให้แอปย่อลงเท่าที่มี */
+export function stackSvg(parts: { value: number; color: string }[]): string {
+  const w = 1200
+  let x = 0
+  const rects = splitWidth(parts.map(p => p.value), w, 12).map((seg, i) => {
+    const gap = i < parts.length - 1 ? 3 : 0
+    const rect = `<rect x="${x}" width="${seg - gap}" height="${STACK_H}" fill="${parts[i]!.color}"/>`
+    x += seg
+    return rect
+  })
+  return `<svg ${XMLNS} width="${w}" height="${STACK_H}" viewBox="0 0 ${w} ${STACK_H}" preserveAspectRatio="none"><clipPath id="r"><rect width="${w}" height="${STACK_H}" rx="4"/></clipPath><g clip-path="url(#r)">${rects.join('')}</g></svg>`
+}
+
 /** สวิตช์: เทา = ปิด, ส้ม = กำลังเปิด, เขียว = เปิด */
 export function switchSvg(status: RemoteState['status']): string {
   const on = status === 'on' || status === 'starting'
