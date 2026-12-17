@@ -42,7 +42,7 @@ import {
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.1.22'
+const VERSION = '0.1.23'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -704,6 +704,12 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // /clear และ /resume เปลี่ยน session โดยไม่มี session.start: เริ่มนับ thread หลักใหม่ให้ตรงกับ session id
+  on('session.end', async ($, e, next) => {
+    await update($, sessionModelsAtom, () => [])
+    return next(e)
+  })
+
   on('command.run', { command: 'subagents' }, async ($, e) => {
     const arg = String(e.args ?? '').trim().toLowerCase()
     if (arg === 'on' || arg === 'off') {
@@ -933,8 +939,8 @@ export const register: Register = on => {
     const usage = await read($, usageAtom)
     const paneOpen = await read($, paneOpenAtom)
     const five = freshLimits(usage.limits, await $.clock.now()).find(l => l.kind === 'five_hour')
-    // ยังไม่รู้เวลาเริ่ม session = ยังแยกงานเก่าในประวัติออกไม่ได้ จึงไม่นับ sub-agents
-    const runs = usage.startedAt > 0 ? (await read($, runsAtom)).filter(r => r.startedAt >= usage.startedAt) : []
+    const sessionId = await $.session.id()
+    const runs = (await read($, runsAtom)).filter(r => r.sessionId === sessionId)
     const models = tokensByModel(await read($, sessionModelsAtom), runs)
       .map(([name, g]) => ({ name, value: g.main + g.sub, color: modelLook(name).grad[0] as Color }))
       .filter(m => m.value > 0)
@@ -1157,9 +1163,9 @@ export const register: Register = on => {
     const data = (() => {
       const startOfToday = startOfDay(now)
       const from =
-        range === 'session' ? usage.startedAt : range === 'today' ? startOfToday : range === 'week' ? now - 7 * 86_400_000 : 0
+        range === 'today' ? startOfToday : range === 'week' ? now - 7 * 86_400_000 : 0
       // ตัดรายการที่ถูกบล็อก (ของเก่าที่เคยบันทึกไว้) ออกจากทุกส่วนของแผง
-      const list = runs.filter(r => r.startedAt >= from && r.status !== 'denied')
+      const list = runs.filter(r => (range === 'session' ? r.sessionId === sessionId : r.startedAt >= from) && r.status !== 'denied')
       const counted = list
       const byRole = new Map<string, { n: number; tok: number; models: Set<string> }>()
       for (const r of counted) {

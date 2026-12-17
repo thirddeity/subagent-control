@@ -349,6 +349,38 @@ test('แถบเหนือช่องพิมพ์: เส้นเดี
   }
 })
 
+test('ยอด session นี้: resume แล้วไม่นับ sub-agent ของ session อื่น และ /clear แล้วเริ่มนับใหม่', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  // session ที่ resume มา เริ่มตั้งแต่ 1 ชม. ก่อน
+  on('session.usage', () => ({ value: { startedAt: now - 3_600_000, rateLimits: [], context: { window: 0 } } }) as never)
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }) as never)
+  const run = { role: 'light', type: 'x', description: 'งาน', status: 'done', startedAt: now - 60_000, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, durationMs: 1 }
+  await started($, on, {}, {
+    'runs-2': [
+      { ...run, agentId: 'm', sessionId: 's1', model: 'claude-sonnet-5-5', input: 20_000 },
+      { ...run, agentId: 'o', sessionId: 's2', model: 'claude-haiku-5-5', input: 9_000_000 },
+    ],
+  })
+  await $.turn.complete({ reason: 'answer', answer: 'ok', durationMs: 1, usage: { model: 'claude-opus-5-5', input_tokens: 5000, output_tokens: 0 } } as never)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+  expect((await band.find({ type: 'Text', text: /session นี้/ }))?.text).toContain('25k')
+  expect(await band.find({ type: 'Text', text: /Haiku/ })).toBeUndefined()
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await pane.press({ key: 'settings' })
+  await pane.select({ key: 'range', value: 'session' })
+  expect(await pane.find({ type: 'Text', text: /9\.0M/ })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /20k/ })).toBeDefined()
+  await pane.select({ key: 'range', value: 'all' })
+  expect(await pane.find({ type: 'Text', text: /9\.0M/ })).toBeDefined()
+  await pane.unmount()
+
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: {} } as never)
+  expect(await band.find({ type: 'Text', text: /Opus/ })).toBeUndefined()
+  await band.unmount()
+})
+
 test('แถบเหนือช่องพิมพ์: ไม่มีสวิตช์และปุ่มซ่อน, ซ่อน/แสดงได้จากแผง', async ($, on) => {
   // engine วาดแถบว่างเมื่อ mod ส่งต่อ
   on('ui.render', ($, e) => {
