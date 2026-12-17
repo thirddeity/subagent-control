@@ -1,19 +1,41 @@
 import { atom, read, update } from 'claude-code'
-import type { Color, EngineInterface, Register } from 'claude-code'
+import type { Color, Elements, EngineInterface, Register, TurnUsage } from 'claude-code'
 
 import type {
-  AccountInfo,
   Config,
   EffortChoice,
   HistoryRange,
+  LimitSnap,
   ModelChoice,
   ModelDay,
+  Picker,
+  RemoteState,
   RoleId,
   RoleRule,
   Run,
   Tab,
+  Tokens,
   UsageSnap,
 } from '../types'
+import { duplicateReason, findDuplicate, taskKey } from './dedupe'
+import {
+  BAR_H,
+  DARK,
+  ICON_BACK,
+  ICON_CUBE,
+  ICON_GEAR,
+  ICON_USAGE,
+  PICKED,
+  RING,
+  RINGS_PX,
+  barSvg,
+  checkSvg,
+  claudeSvg,
+  effortIcon,
+  modelLook,
+  ringsSvg,
+  switchSvg,
+} from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
@@ -29,98 +51,93 @@ const STALE_MS = 2 * 60 * 60 * 1000
 type RoleDef = {
   id: RoleId
   name: string
-  purpose: string
-  short: string
-  usedFor: string
+  hint: string
   forModel: string
+  when: string
   prompt: string
-  disallowedTools?: string[]
   defaults: RoleRule
 }
 
-const READ_ONLY = ['Edit', 'Write', 'NotebookEdit']
+/** กติการ่วมของทุกระดับ: ระดับบอกความยาก ส่วนงานเป็นประเภทไหน brief เป็นคนบอก */
+const WORKER_PROMPT = [
+  'You own one well-scoped task. It can be any kind of work: code, documents, research, design, planning, review, data or running commands; do it to the standard of that craft.',
+  'Do exactly what the brief asks and do not widen its scope. If the brief asks only for an answer (a review, search, research or plan), do not edit files.',
+  'For facts outside the project, read primary sources instead of relying on memory, cite them, and say what you could not verify. Never invent a fact, API name or URL.',
+  'If a decision the brief does not settle would change the result, report it as an open question instead of guessing.',
+  'Check your work before reporting, then report briefly: the result, files changed if any, how you checked it, and open questions.',
+].join(' ')
 
+// เรียงจากยากไปเบา; แบ่งตามความยาก ไม่ใช่ประเภทงาน จึงรับงานเอกสาร/ออกแบบ/ค้นคว้าได้ทุกระดับ
 const ROLES: RoleDef[] = [
   {
-    id: 'advisor',
-    name: 'วางแผน / รีวิว',
-    short: 'วิเคราะห์ · ออกแบบ · รีวิว',
-    purpose: 'คิดก่อนลงมือ: วิเคราะห์ปัญหา ออกแบบ วางแผน รีวิวโค้ด',
-    usedFor: 'agent แบบ Plan และงานที่เกี่ยวกับ review / ออกแบบ / วางแผน',
+    id: 'hardest',
+    name: 'ยากที่สุด',
+    hint: 'ปัญหาที่ระดับอื่นแก้ไม่ได้',
     forModel:
-      'Advisor: use BEFORE changing code when a problem needs deep analysis, a design or plan, a code review, or a hard judgment call. Returns advice; does not edit files.',
-    prompt:
-      'You are the advisor. Think carefully, weigh trade-offs, and return a clear recommendation, plan or review with concrete file and line references. Build on any researcher or explorer findings in your brief instead of redoing them, and treat what they marked unverified as open. If you lack a fact you need, name it in your report so it can be looked up. Do not edit files.',
-    disallowedTools: READ_ONLY,
+      'Hardest tier, any kind of work: problems that resisted a lower tier, very subtle logic, or the most demanding design or analysis. A reserve: use only when the task clearly needs it.',
+    when: 'a problem a lower tier already failed at, or one that is clearly exceptional. A reserve, not a default',
+    prompt: 'This task is exceptionally hard. Find and confirm the real cause or core difficulty before you commit to an approach.',
+    defaults: { enabled: true, model: 'claude-fable-5-2', effort: 'high' },
+  },
+  {
+    id: 'complex',
+    name: 'ซับซ้อน',
+    hint: 'ยังไม่รู้คำตอบ ต้องสืบหรือคิดเอง',
+    forModel:
+      'Complex tier, any kind of work: the answer or approach is not known yet. Root-cause investigation, unfamiliar code, architecture, a new design direction, open-ended research.',
+    when: 'work that needs insight: unclear cause, unfamiliar material, a design or plan from scratch, anything where a wrong first approach is expensive',
+    prompt: 'The approach is not known yet. Explore first, weigh the alternatives, and explain why you chose yours.',
+    defaults: { enabled: true, model: 'claude-opus-5-5', effort: 'xhigh' },
+  },
+  {
+    id: 'careful',
+    name: 'ละเอียด',
+    hint: 'รู้วิธีแล้ว แต่พลาดไม่ได้',
+    forModel:
+      'Careful tier, any kind of work: the approach is clear but mistakes are costly. Reviews of code or documents, delicate refactors, work with many edge cases.',
+    when: 'work that needs thoroughness: reviews, delicate multi-file changes, documents where details matter',
+    prompt: 'Mistakes are costly here. List what must stay true and the edge cases before you start, and check each one at the end.',
     defaults: { enabled: true, model: 'claude-opus-5-5', effort: 'high' },
   },
   {
-    id: 'explorer',
-    name: 'ค้นหาโค้ด',
-    short: 'ค้นหา · อ่านโค้ด',
-    purpose: 'ค้นหาไฟล์ อ่านโค้ด แล้วสรุปว่าอะไรอยู่ตรงไหน',
-    usedFor: 'agent แบบ Explore และงานค้นหา / อ่าน / สรุปโค้ด',
+    id: 'standard',
+    name: 'ทั่วไป',
+    hint: 'งานปกติที่โจทย์ชัด',
     forModel:
-      'Explorer: use to search the codebase, read many files and report where things are and how they connect. Fast and cheap; does not edit files.',
-    prompt:
-      'You are the explorer. Search and read efficiently, then report findings concisely with file paths and line numbers. Do not edit files.',
-    disallowedTools: READ_ONLY,
-    defaults: { enabled: true, model: 'claude-haiku-5-5', effort: 'low' },
-  },
-  {
-    id: 'researcher',
-    name: 'ค้นคว้า',
-    short: 'ค้นเว็บ · อ่าน docs',
-    purpose: 'หาข้อมูลจริงจากเว็บและเอกสารทางการ แล้วสรุปพร้อมแหล่งอ้างอิง',
-    usedFor: 'งานที่มีคำว่า research / อ่าน docs / ค้นคว้า / หาข้อมูล / changelog',
-    forModel:
-      'Researcher: use to look up real information outside the codebase: read official docs, changelogs and web sources, check how a library or API actually works, compare options. Returns a sourced summary that the advisor and coder can build on; does not edit files.',
-    prompt: [
-      'You are the researcher. Find out how things actually work from primary sources instead of memory: use WebSearch and WebFetch (and any docs or MCP tools you have) and prefer official documentation, changelogs and source repositories over blog posts. Read the pages, do not stop at search snippets.',
-      'Check versions and dates: say which version or date each fact applies to, and flag anything that may be out of date or that sources disagree on.',
-      'Never invent a fact, URL, API name or version. If a page is unreachable or you could not verify something, say so plainly.',
-      'Report back in this shape so the others can reuse it as is: 1) Answer (a few lines). 2) Key facts, each with its source URL and version/date. 3) What is uncertain or unverified. 4) What this means for the task (constraints, gotchas, a recommended approach). Keep it concise; no long quotes from sources.',
-      'You work alongside the other roles: the explorer finds things in the codebase, you find things outside it, the advisor turns both into a plan, the coder implements it. If the task also needs code facts, say exactly what the explorer should look for instead of guessing about this codebase. Do not edit files.',
-    ].join(' '),
-    disallowedTools: READ_ONLY,
+      'Standard tier, any kind of work with a clear brief: implement a feature, write a document, build a screen from a decided design, look something up and summarize it.',
+    when: 'ordinary work with a clear brief, including writing documents, building a decided design and focused research',
+    prompt: 'The brief is clear. Follow it and stay consistent with what is already there.',
     defaults: { enabled: true, model: 'claude-sonnet-5-5', effort: 'medium' },
   },
   {
-    id: 'coder',
-    name: 'เขียนโค้ด',
-    short: 'เขียน · แก้โค้ด',
-    purpose: 'แก้หรือเขียนโค้ดตามแผนที่ตกลงกันแล้ว',
-    usedFor: 'agent แบบ general-purpose ที่ไม่เข้า role อื่น',
+    id: 'light',
+    name: 'เบา',
+    hint: 'งานซ้ำ ค้นหา รันคำสั่ง',
     forModel:
-      'Coder: use to implement a well-defined code change (edit or create files) once the plan is clear.',
-    prompt:
-      'You are the coder. Implement the requested change exactly, keep edits minimal and consistent with the surrounding code, and report what you changed. Follow the plan and any researcher findings in your brief (API names, versions, gotchas) rather than guessing from memory; if something you need is missing or contradicts the code, say so in your report instead of improvising.',
-    defaults: { enabled: true, model: 'claude-sonnet-5-5', effort: 'medium' },
-  },
-  {
-    id: 'runner',
-    name: 'รันเทสต์ / build',
-    short: 'รันคำสั่ง · เทสต์ · build',
-    purpose: 'รันคำสั่ง เทสต์ build lint แล้วสรุปผล',
-    usedFor: 'งานที่มีคำว่า test / run / build / lint / รัน / เทสต์',
-    forModel:
-      'Runner: use to run commands, tests, builds or linters and summarize the results and failures. Does not edit files.',
-    prompt:
-      'You are the runner. Run the requested commands, then report pass/fail and the relevant error output briefly. Do not edit files.',
-    disallowedTools: READ_ONLY,
+      'Light tier, any mechanical work: search and read files, run tests, builds or commands and summarize the result, renames, formatting, small fixes. Fast and cheap.',
+    when: 'mechanical work: searching, running tests, builds or commands, renames, formatting, small isolated fixes',
+    prompt: 'This is mechanical work. Be quick and report only what matters, with file paths and line numbers where they help.',
     defaults: { enabled: true, model: 'claude-haiku-5-5', effort: 'low' },
   },
 ]
+/** ชื่อ role ก่อนเปลี่ยนเป็นระดับ: ประวัติเก่ายังอ้างถึง */
+const OLD_ROLE_NAMES: Record<string, string> = {
+  advisor: 'วางแผน / รีวิว',
+  explorer: 'ค้นหาโค้ด',
+  researcher: 'ค้นคว้า',
+  coder: 'เขียนโค้ด',
+  runner: 'รันเทสต์ / build',
+}
 const ROLE_BY_ID = Object.fromEntries(ROLES.map(r => [r.id, r])) as Record<RoleId, RoleDef>
 
 const DEFAULT_CONFIG: Config = {
   enabled: true,
   roles: {
-    advisor: ROLE_BY_ID.advisor.defaults,
-    explorer: ROLE_BY_ID.explorer.defaults,
-    researcher: ROLE_BY_ID.researcher.defaults,
-    coder: ROLE_BY_ID.coder.defaults,
-    runner: ROLE_BY_ID.runner.defaults,
+    hardest: ROLE_BY_ID.hardest.defaults,
+    complex: ROLE_BY_ID.complex.defaults,
+    careful: ROLE_BY_ID.careful.defaults,
+    standard: ROLE_BY_ID.standard.defaults,
+    light: ROLE_BY_ID.light.defaults,
   },
   maxParallel: 0,
   saverAt: 0,
@@ -128,11 +145,13 @@ const DEFAULT_CONFIG: Config = {
 }
 const EMPTY_USAGE: UsageSnap = { at: 0, startedAt: 0, limits: [], contextWindow: 0 }
 
-const tabAtom = atom({ plugin: 'subagent-control', key: 'tab' } as const, 'models')
+const tabAtom = atom({ plugin: 'subagent-control', key: 'tab' } as const, 'main')
+const pickerAtom = atom({ plugin: 'subagent-control', key: 'picker' } as const, '')
+const remoteAtom = atom({ plugin: 'subagent-control', key: 'remote' } as const, { status: 'off' } as RemoteState)
 const rangeAtom = atom({ plugin: 'subagent-control', key: 'range' } as const, 'today')
 const paneOpenAtom = atom({ plugin: 'subagent-control', key: 'paneOpen' } as const, false)
 const configAtom = atom({ plugin: 'subagent-control', key: 'config' } as const, DEFAULT_CONFIG, {
-  shape: 'config-2',
+  shape: 'config-3',
 })
 const runsAtom = atom({ plugin: 'subagent-control', key: 'runs' } as const, [] as Run[], { shape: 'runs-2' })
 const modelUsageAtom = atom({ plugin: 'subagent-control', key: 'modelUsage' } as const, [] as ModelDay[], {
@@ -140,12 +159,11 @@ const modelUsageAtom = atom({ plugin: 'subagent-control', key: 'modelUsage' } as
 })
 const sessionModelsAtom = atom({ plugin: 'subagent-control', key: 'sessionModels' } as const, [] as ModelDay[])
 const noticeAtom = atom({ plugin: 'subagent-control', key: 'notice' } as const, '')
+/** เดินทุกวินาทีเมื่อมีงานที่กำลังทำ เพื่อให้แผงวาดเวลาใหม่ */
+const tickAtom = atom({ plugin: 'subagent-control', key: 'tick' } as const, 0)
 const dedupedAtom = atom({ plugin: 'subagent-control', key: 'deduped' } as const, 0)
 const usageAtom = atom({ plugin: 'subagent-control', key: 'usage' } as const, EMPTY_USAGE, {
   shape: 'usage-1',
-})
-const accountAtom = atom({ plugin: 'subagent-control', key: 'account' } as const, { source: 'none' } as AccountInfo, {
-  shape: 'account-1',
 })
 
 const MODEL_OPTS: { value: ModelChoice; label: string }[] = [
@@ -182,21 +200,14 @@ const RANGE_OPTS: { value: HistoryRange; label: string }[] = [
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
 
-function roleOf(type: string, text: string): RoleId | undefined {
+function roleOf(type: string): RoleId | undefined {
   if (type.startsWith(AGENT_PREFIX)) {
     const id = type.slice(AGENT_PREFIX.length)
     return id in ROLE_BY_ID ? (id as RoleId) : undefined
   }
-  if (type === 'Explore') return 'explorer'
-  if (type === 'Plan') return 'advisor'
-  if (type !== 'general-purpose') return undefined
-  const t = text.toLowerCase()
-  if (/\b(test|tests|run|build|lint|typecheck|ci)\b|รัน|เทสต์|ทดสอบ/.test(t)) return 'runner'
-  if (/\b(review|design|plan|architect|analy[sz]e|advise|audit)\b|รีวิว|ออกแบบ|วางแผน|วิเคราะห์/.test(t)) return 'advisor'
-  // ค้นคว้านอกโปรเจกต์ (เว็บ/เอกสารทางการ) ต้องเช็กก่อนค้นหาโค้ด และไม่จับคำว่า docs เฉย ๆ เพราะอาจเป็นงานเขียนเอกสาร
-  if (/\b(research|look\s?up|web\s?search|read (the )?(official )?docs?|check (the )?(official )?docs?|official docs?|documentation for|changelog|release notes)\b|ค้นคว้า|หาข้อมูล|อ่าน\s?docs|อ่านเอกสาร|ดูเอกสาร/.test(t)) return 'researcher'
-  if (/\b(search|find|explore|locate|investigate|look for)\b|ค้นหา|หาไฟล์|สำรวจ/.test(t)) return 'explorer'
-  return 'coder'
+  if (type === 'Explore') return 'light'
+  if (type === 'Plan') return 'careful'
+  return type === 'general-purpose' ? 'standard' : undefined
 }
 
 // ---------- กันงานซ้ำ ----------
@@ -206,115 +217,6 @@ let inflight: { id: string; description: string; type: string; status: string; k
 let inflightSeq = 0
 /** เวลาเริ่ม session นี้: งานของ session ก่อนไม่นับเป็น "เพิ่งเสร็จ" */
 let sessionStartedAt = 0
-
-/** ช่วงเวลาที่ถือว่างานที่เพิ่งเสร็จยัง "สด" (spawn ซ้ำในช่วงนี้ = ทำซ้ำ) */
-const RECENT_MS = 15 * 60 * 1000
-const STOP = new Set([
-  'the', 'a', 'an', 'and', 'or', 'of', 'to', 'for', 'in', 'on', 'with', 'from', 'by', 'at', 'is', 'it', 'this', 'that',
-  'again', 're', 'ซ้ำ', 'อีกครั้ง', 'ใหม่',
-])
-
-/** ตัดคำ: ภาษาไทยไม่มีช่องว่างคั่นคำ จึงใช้ Intl.Segmenter ถ้า runtime มี */
-function splitWords(text: string): string[] {
-  const chunks = text.split(/[^\p{L}\p{M}\p{N}_.\/-]+/u).filter(Boolean)
-  const Seg = (Intl as unknown as { Segmenter?: new (l: string, o: { granularity: 'word' }) => { segment(t: string): Iterable<{ segment: string; isWordLike?: boolean }> } }).Segmenter
-  if (!Seg) return chunks
-  const seg = new Seg('th', { granularity: 'word' })
-  return chunks.flatMap(c =>
-    /[\u0E00-\u0E7F]/.test(c) ? [...seg.segment(c)].filter(x => x.isWordLike !== false).map(x => x.segment) : [c],
-  )
-}
-
-/** คำสำคัญของงาน: คำใน description + path/ชื่อไฟล์ที่ prompt อ้างถึง */
-function taskKey(description: string, prompt: string): string[] {
-  const words = splitWords(description.toLowerCase())
-    .map(w => w.replace(/^[.\/-]+|[.\/-]+$/g, ''))
-    .filter(w => (w.length > 1 || /\d/.test(w)) && !STOP.has(w))
-  const files = (prompt.slice(0, 4000).match(/[\w.\/-]*[\w-]+\.[a-z]{1,5}\b/gi) ?? [])
-    .map(f => f.toLowerCase().replace(/^\.\//, ''))
-    .filter(f => /[\/]/.test(f) || /\.(tsx?|jsx?|py|go|rs|java|kt|swift|rb|php|cs|vue|svelte|sql|md|json|ya?ml)$/.test(f))
-  return [...new Set([...words, ...files.map(f => `file:${f}`)])]
-}
-
-function similarity(a: string[], b: string[]): number {
-  if (a.length === 0 || b.length === 0) return 0
-  const sb = new Set(b)
-  const inter = a.filter(x => sb.has(x)).length
-  return inter / (a.length + b.length - inter)
-}
-
-const normDesc = (d: string) => d.toLowerCase().replace(/\s+/g, ' ').trim()
-
-/** ไฟล์ context ที่ brief มักอ้างร่วมกัน (แผน, เอกสาร, config) — ไม่ใช่เป้าหมายของงาน */
-const isContextFile = (k: string) =>
-  /\.(md|mdx|txt|lock)$/.test(k) || /(^|\/)(package(-lock)?\.json|tsconfig[\w.-]*\.json|claude\.md|agents\.md|readme\.[a-z]+)$/.test(k)
-/** กริยาทั่วไปที่ไม่บอกเป้าหมาย */
-const GENERIC = new Set([
-  'review', 'check', 'fix', 'run', 'test', 'tests', 'implement', 'update', 'add', 'find', 'search', 'read', 'verify',
-  'รีวิว', 'ตรวจ', 'แก้', 'แก้ไข', 'รัน', 'เทสต์', 'ทดสอบ', 'ค้นหา', 'หา', 'อ่าน', 'เพิ่ม', 'เขียน',
-])
-
-/** กลุ่มของงาน: role ที่ mod จัดให้ (advisor แบบ Plan / general-purpose ที่ทำ review นับเป็นกลุ่มเดียวกัน) */
-const groupOf = (type: string, description: string) => roleOf(type, description) ?? type
-
-/** งานสองงานคือ "ที่เดิม" ไหม: กลุ่มเดียวกัน และ description เดียวกัน หรือคำสำคัญ/ไฟล์เป้าหมายทับกันเกือบหมด */
-function sameTask(
-  a: { type: string; description: string; key?: string[] },
-  b: { type: string; description: string; key?: string[] },
-  min: number,
-  byFiles: boolean,
-): boolean {
-  if (groupOf(a.type, a.description) !== groupOf(b.type, b.description)) return false
-  const ka = a.key ?? taskKey(a.description, '')
-  const kb = b.key ?? taskKey(b.description, '')
-  const fa = ka.filter(k => k.startsWith('file:') && !isContextFile(k))
-  const fb = kb.filter(k => k.startsWith('file:') && !isContextFile(k))
-  const fileSim = fa.length > 0 && fb.length > 0 ? similarity(fa, fb) : undefined
-  // description เดียวกันแต่ชี้ไฟล์คนละชุด (เช่น "Fix failing tests" คนละ package) = คนละงาน
-  if (fileSim !== undefined && fileSim < 0.3) return false
-  if (normDesc(a.description) !== '' && normDesc(a.description) === normDesc(b.description)) return true
-  // ไฟล์เป้าหมายชุดเดียวกัน + มีคำบอกเป้าหมายร่วมกัน = ที่เดิม แม้ description ต่างกัน
-  if (byFiles && fileSim !== undefined && fileSim >= 0.8) {
-    const wa = ka.filter(k => !k.startsWith('file:') && !GENERIC.has(k))
-    const wb = new Set(kb.filter(k => !k.startsWith('file:') && !GENERIC.has(k)))
-    if (wa.some(w => wb.has(w))) return true
-  }
-  return similarity(ka.filter(k => !k.startsWith('file:') || !isContextFile(k)), kb.filter(k => !k.startsWith('file:') || !isContextFile(k))) >= min
-}
-
-/** สถานะที่ยังถือว่าทำงานอยู่ (pending/running/waiting/idle) */
-const isActive = (status: string) => status !== 'completed' && status !== 'failed' && status !== 'killed'
-
-export type Duplicate = { kind: 'running' | 'recent'; id: string; description: string; type: string; name?: string; endedAt?: number }
-
-/** หา sub-agent ที่ทำงานเดียวกันอยู่ (ยังรันอยู่จริง) หรือเพิ่งทำเสร็จ */
-function findDuplicate(
-  want: { type: string; description: string; key: string[] },
-  live: ReadonlyArray<{ id: string; description: string; type: string; status: string; name?: string; key?: string[] }>,
-  runs: Run[],
-  now: number,
-  sinceMs: number,
-): Duplicate | undefined {
-  const keyOf = (id: string) => runs.find(r => r.agentId === id)?.key
-  for (const a of live) {
-    if (!isActive(a.status)) continue
-    if (sameTask({ ...a, key: a.key ?? keyOf(a.id) }, want, 0.6, true)) {
-      return { kind: 'running', id: a.id, description: a.description, type: a.type, name: a.name }
-    }
-  }
-  // งานที่เพิ่งเสร็จ: เฉพาะงานอ่านอย่างเดียว (รีวิว/ค้นหา) ใน session นี้ — รันเทสต์หรือแก้โค้ดซ้ำหลังแก้เป็นเรื่องปกติ
-  const g = groupOf(want.type, want.description)
-  if (g !== 'advisor' && g !== 'explorer' && g !== 'researcher') return undefined
-  const activeIds = new Set(live.filter(a => isActive(a.status)).map(a => a.id))
-  for (const r of [...runs].reverse()) {
-    if (r.status !== 'done' || r.endedAt === undefined || now - r.endedAt > RECENT_MS || activeIds.has(r.agentId)) continue
-    if (r.startedAt < sinceMs) continue
-    if (sameTask(r, want, 0.8, false)) {
-      return { kind: 'recent', id: r.agentId, description: r.description, type: r.type, endedAt: r.endedAt }
-    }
-  }
-  return undefined
-}
 
 /** agent ที่ยังทำงานอยู่: ถามจาก engine ($.agent.list) ถ้ามี ไม่งั้นใช้ประวัติของ mod เอง */
 async function liveAgents($: EngineInterface, runs: Run[], now: number) {
@@ -328,23 +230,6 @@ async function liveAgents($: EngineInterface, runs: Run[], now: number) {
     .map(r => ({ id: r.agentId, description: r.description, type: r.type, status: 'running' as const }))
 }
 
-function duplicateReason(d: Duplicate, now: number): string {
-  const who = `"${d.description}" (${d.type}, id ${d.id}${d.name ? `, ชื่อ ${d.name}` : ''})`
-  if (d.kind === 'running') {
-    return [
-      `งานนี้ซ้ำกับ sub-agent ที่กำลังทำอยู่: ${who}.`,
-      'Do not start another agent on the same target. Wait for that agent\'s result' +
-        (d.name ? `, or send it extra instructions with SendMessage to "${d.name}"` : '') +
-        '. Do not do this work yourself in the main thread either.',
-    ].join(' ')
-  }
-  const mins = Math.max(1, Math.round((now - (d.endedAt ?? now)) / 60000))
-  return [
-    `งานนี้เพิ่งทำเสร็จไปเมื่อ ${mins} นาทีที่แล้วโดย ${who}.`,
-    'Use that agent\'s result instead of redoing it. Only if the code changed after it finished, spawn again with a description that names what changed, and limit the brief to those changes.',
-  ].join(' ')
-}
-
 function fmtTok(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
   if (n >= 1000) return `${Math.round(n / 1000)}k`
@@ -355,15 +240,11 @@ const fmtClock = (ms: number) => {
   const d = new Date(ms)
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
-const fmtDay = (ms: number) => {
-  const d = new Date(ms)
-  return `${pad2(d.getDate())}/${pad2(d.getMonth() + 1)}`
-}
 function fmtDur(ms: number): string {
   const s = Math.round(ms / 1000)
   if (s < 60) return `${s} วิ`
   const m = Math.floor(s / 60)
-  return m < 60 ? `${m} นาที` : `${Math.floor(m / 60)} ชม. ${m % 60} นาที`
+  return m < 60 ? `${m} นาที ${s % 60} วิ` : `${Math.floor(m / 60)} ชม. ${m % 60} นาที`
 }
 function bar(pct: number, width: number): string {
   const w = Math.max(4, width)
@@ -413,6 +294,15 @@ const STATUS_LABEL: Record<Run['status'], string> = {
   denied: 'ถูกบล็อก',
   unknown: 'ไม่ทราบผล',
 }
+/** เครื่องหมายแทน Claude ตัวเล็กเมื่อวาดรูปไม่ได้ */
+const TASK_MARK: Record<Run['status'], [string, Color]> = {
+  running: ['●', 'suggestion'],
+  done: ['✓', 'success'],
+  failed: ['✗', 'error'],
+  aborted: ['✗', 'inactive'],
+  denied: ['✗', 'inactive'],
+  unknown: ['○', 'inactive'],
+}
 function modelName(m: string): string {
   if (m === 'inherit') return 'เหมือน main'
   const hit = /(opus|sonnet|haiku|fable)-(\d+)-(\d+)/i.exec(m)
@@ -420,49 +310,79 @@ function modelName(m: string): string {
   for (const k of ['opus', 'sonnet', 'haiku', 'fable']) if (m.toLowerCase().includes(k)) return k[0]!.toUpperCase() + k.slice(1)
   return m || '?'
 }
-function planName(a: AccountInfo): string | undefined {
-  const s = `${a.tier ?? ''} ${a.orgType ?? ''} ${a.billing ?? ''}`.toLowerCase()
-  if (s.includes('max_20x') || s.includes('20x')) return 'Max 20x'
-  if (s.includes('max_5x') || s.includes('5x')) return 'Max 5x'
-  if (s.includes('max')) return 'Max'
-  if (s.includes('enterprise')) return 'Enterprise'
-  if (s.includes('team')) return 'Team'
-  if (s.includes('pro')) return 'Pro'
-  return a.orgType ?? a.billing
-}
-const roleLabel = (r: Run['role']) => (r === 'other' ? 'อื่น ๆ' : ROLE_BY_ID[r].name)
-const totalTok = (r: Run) => r.input + r.cacheRead + r.cacheWrite + r.output
-const modelTok = (d: ModelDay) => d.input + d.cacheRead + d.cacheWrite + d.output
+const roleLabel = (r: Run['role']) => ROLE_BY_ID[r as RoleId]?.name ?? OLD_ROLE_NAMES[r] ?? 'อื่น ๆ'
+const sumTok = (t: Tokens) => t.input + t.output + t.cacheRead + t.cacheWrite
+const totalTok = (r: Run) => sumTok(r) + (r.pending ? sumTok(r.pending) : 0)
+const NO_TOKENS: Tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+const toTokens = (u: Partial<TurnUsage>): Tokens => ({
+  input: u.input_tokens ?? 0,
+  output: u.output_tokens ?? 0,
+  cacheRead: u.cache_read_input_tokens ?? 0,
+  cacheWrite: u.cache_creation_input_tokens ?? 0,
+})
+const addTokens = <T extends Tokens>(a: T, b: Tokens): T => ({
+  ...a,
+  input: a.input + b.input,
+  output: a.output + b.output,
+  cacheRead: a.cacheRead + b.cacheRead,
+  cacheWrite: a.cacheWrite + b.cacheWrite,
+})
 const DAY_MS = 86_400_000
 const startOfDay = (ms: number) => new Date(new Date(ms).toDateString()).getTime()
-type TurnUsage = {
-  model?: string
-  input_tokens?: number
-  output_tokens?: number
-  cache_read_input_tokens?: number
-  cache_creation_input_tokens?: number
-}
 /** บวก token ของ 1 turn ลงแถวของ (วัน, model) นั้น */
 function addModelUsage(list: ModelDay[], at: number, u: TurnUsage): ModelDay[] {
   const model = u.model ?? ''
-  const add = (d: ModelDay): ModelDay => ({
-    ...d,
-    input: d.input + (u.input_tokens ?? 0),
-    output: d.output + (u.output_tokens ?? 0),
-    cacheRead: d.cacheRead + (u.cache_read_input_tokens ?? 0),
-    cacheWrite: d.cacheWrite + (u.cache_creation_input_tokens ?? 0),
-    turns: d.turns + 1,
-  })
+  const add = (d: ModelDay): ModelDay => ({ ...addTokens(d, toTokens(u)), turns: d.turns + 1 })
   if (list.some(d => d.at === at && d.model === model)) return list.map(d => (d.at === at && d.model === model ? add(d) : d))
-  return [...list, add({ at, model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: 0 })]
+  return [...list, add({ at, model, ...NO_TOKENS, turns: 0 })]
 }
-const isLive = (r: Run, now: number) => r.status === 'running' && now - r.startedAt < STALE_MS
+/** เวลาที่รอบปัจจุบันเริ่ม: งานที่ถูกเรียกให้ทำต่อนับจากตอนทำต่อ */
+const roundStart = (r: Run) => r.resumedAt ?? r.startedAt
+const isLive = (r: Run, now: number) => r.status === 'running' && now - roundStart(r) < STALE_MS
+/**
+ * ราย 5 ชม.: engine ส่งมาเฉพาะรอบที่มีข้อมูลล่าสุด พอรอบหมดและยังไม่มีข้อความใหม่ รอบนี้จะหายไป
+ * (หรือยังเป็นตัวเลขเก่าที่เลยเวลารีเซ็ตแล้ว) จึงถือเป็น 0% เสมอเมื่อเป็นบัญชีที่มีขีดจำกัด
+ */
+function freshLimits(limits: LimitSnap[], now: number): LimitSnap[] {
+  if (limits.length === 0) return limits
+  const fresh = limits.map(l =>
+    l.kind === 'five_hour' && l.resetsAt && Date.parse(l.resetsAt) <= now ? { ...l, percent: 0, resetsAt: undefined } : l,
+  )
+  return fresh.some(l => l.kind === 'five_hour') ? fresh : [{ kind: 'five_hour', percent: 0 }, ...fresh]
+}
 
 // ---------- writers ----------
 
-async function setConfig($: EngineInterface, fn: (c: Config) => Config) {
-  const v = await update($, configAtom, fn)
-  await $.store.set('config-2', v)
+/**
+ * ไฟล์ store ใช้ร่วมกันทุก session: อ่านค่าล่าสุดแล้วเปลี่ยนเฉพาะส่วนของตัวเอง
+ * ถ้ามี session อื่นเขียนแทรก (version ไม่ตรง) ให้อ่านใหม่แล้วลองอีกครั้ง
+ */
+async function mutateStore($: EngineInterface, key: string, fn: (stored: unknown) => unknown) {
+  for (let i = 0; i < 20; i++) {
+    const held = (await $.store.get(key, { isVersioned: true })) as { value: unknown; version?: unknown } | undefined
+    // Claude Code รุ่นเก่า (เช่น 2.1.325) ไม่รู้จัก version และคืนค่าตรง ๆ: ยังรวมกับค่าล่าสุดได้ แต่กันเขียนแทรกไม่ได้
+    if (typeof held?.version !== 'number') return $.store.set(key, fn(held))
+    if ((await $.store.set(key, fn(held.value), { ifVersion: held.version })).isSet) return
+  }
+  throw new Error(`บันทึก ${key} ไม่ได้: session อื่นเขียนอยู่ตลอด`)
+}
+const listOf = <T,>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : [])
+
+type ConfigPatch = Partial<Omit<Config, 'roles'>> & { roles?: Partial<Record<RoleId, Partial<RoleRule>>> }
+function parseConfig(v: unknown): Config {
+  if (!isObj(v)) return DEFAULT_CONFIG
+  const c = v as Partial<Config>
+  return { ...DEFAULT_CONFIG, ...c, roles: { ...DEFAULT_CONFIG.roles, ...c.roles } }
+}
+function patchConfig(c: Config, { roles = {}, ...top }: ConfigPatch): Config {
+  const next = { ...c, ...top, roles: { ...c.roles } }
+  for (const id of Object.keys(roles) as RoleId[]) next.roles[id] = { ...next.roles[id], ...roles[id] }
+  return next
+}
+/** รับเฉพาะค่าที่เปลี่ยน ค่าที่ session อื่นตั้งไว้จึงไม่ถูกทับ */
+async function setConfig($: EngineInterface, patch: ConfigPatch) {
+  const v = await update($, configAtom, c => patchConfig(c, patch))
+  await mutateStore($, 'config-2', s => patchConfig(parseConfig(s), patch))
   // คำอธิบาย Agent tool เปลี่ยนตามสวิตช์ (มีผลใน thread ใหม่ ส่วน thread นี้ agent.spawn ยังบล็อก/ปล่อยตามจริง)
   try {
     $.ui.invalidate('tool.describe')
@@ -472,7 +392,7 @@ async function setConfig($: EngineInterface, fn: (c: Config) => Config) {
   return v
 }
 async function hideBand($: EngineInterface) {
-  await setConfig($, c => ({ ...c, bandHidden: true }))
+  await setConfig($, { bandHidden: true })
   try {
     $.ui.toast('ซ่อนแถบ sub-agents แล้ว · แสดงคืนได้ที่แผง > ตั้งค่า หรือพิมพ์ /subagents band')
   } catch {
@@ -480,18 +400,32 @@ async function hideBand($: EngineInterface) {
   }
 }
 async function setRole($: EngineInterface, id: RoleId, patch: Partial<RoleRule>) {
-  const v = await setConfig($, c => ({ ...c, roles: { ...c.roles, [id]: { ...c.roles[id], ...patch } } }))
+  const v = await setConfig($, { roles: { [id]: patch } })
   await syncAgent($, id, v)
 }
-async function setRuns($: EngineInterface, fn: (r: Run[]) => Run[]) {
-  const v = await update($, runsAtom, r => fn(r).slice(-MAX_RUNS))
-  await $.store.set('runs-2', v)
+/** แก้หรือเพิ่มงานเดียว; undefined = ยังไม่มีในประวัติ */
+async function putRun($: EngineInterface, id: string, fn: (r: Run | undefined) => Run) {
+  const runs = await update($, runsAtom, list => {
+    const run = fn(list.find(r => r.agentId === id))
+    return upsertRun(list, run)
+  })
+  const run = runs.find(r => r.agentId === id)
+  if (run) await mutateStore($, 'runs-2', s => upsertRun(listOf<Run>(s), run))
+}
+function upsertRun(list: Run[], run: Run): Run[] {
+  const has = list.some(r => r.agentId === run.agentId)
+  return (has ? list.map(r => (r.agentId === run.agentId ? run : r)) : [...list, run]).slice(-MAX_RUNS)
+}
+async function clearRuns($: EngineInterface) {
+  await update($, runsAtom, () => [])
+  await $.store.set('runs-2', [])
 }
 
 async function recordMainUsage($: EngineInterface, now: number, u: TurnUsage) {
-  const v = await update($, modelUsageAtom, l => addModelUsage(l, startOfDay(now), u).slice(-MAX_MODEL_DAYS))
-  await $.store.set('model-usage-1', v)
+  const add = (l: ModelDay[]) => addModelUsage(l, startOfDay(now), u).slice(-MAX_MODEL_DAYS)
+  await update($, modelUsageAtom, add)
   await update($, sessionModelsAtom, l => addModelUsage(l, 0, u))
+  await mutateStore($, 'model-usage-1', s => add(listOf<ModelDay>(s)))
 }
 
 /** ลงทะเบียน role เป็น agent type ให้ Claude เลือกใช้ได้ (model + effort ตามที่ตั้ง) */
@@ -501,19 +435,10 @@ async function syncAgent($: EngineInterface, id: RoleId, cfg: Config) {
   await $.agent.register({
     name: id,
     description: def.forModel,
-    prompt: def.prompt,
+    prompt: `${WORKER_PROMPT} ${def.prompt}`,
     model: rule.model,
     ...(rule.effort !== 'default' ? { effort: rule.effort } : {}),
-    ...(def.disallowedTools ? { disallowedTools: def.disallowedTools } : {}),
   })
-}
-
-const WHEN: Record<RoleId, string> = {
-  explorer: 'finding where something lives or how parts connect, whenever it means searching or reading more than a couple of files',
-  researcher: 'finding out how something really works outside the codebase: reading official docs, changelogs or web sources, checking a library or API version, comparing options (it returns a sourced summary)',
-  advisor: 'a design, plan, code review or hard trade-off before you change code',
-  coder: 'an implementation step whose plan is clear, especially independent pieces that can run in parallel',
-  runner: 'running tests, builds, linters or long commands and summarizing the failures',
 }
 
 /** คำสั่งใน system prompt ตอนเปิด sub-agents (ว่าง = ไม่ใส่) */
@@ -521,24 +446,26 @@ function delegationPolicy(cfg: Config): string {
   if (!cfg.enabled) return ''
   const on = ROLES.filter(r => cfg.roles[r.id]?.enabled !== false)
   if (on.length === 0) return ''
-  const lines = on.map(r => `- \`${AGENT_PREFIX}${r.id}\` — ${WHEN[r.id]}.`)
+  const lines = on.map(r => `- \`${AGENT_PREFIX}${r.id}\` — ${r.when}.`)
   return [
     '# Sub-agents (turned on by the user)',
     'The user switched on the Sub-agents panel: they want work delegated to sub-agents rather than done entirely in this thread. This takes precedence over any general advice to avoid spawning agents or to do small searches yourself.',
     'Use the Agent tool with these sub-agent types (each already runs on the model and effort the user picked for it):',
     ...lines,
+    'Tiers are by difficulty, not by kind of work: each takes code, documents, research, design, planning, review or commands.',
     'How to delegate:',
-    '- Delegate every step that matches a role above; keep only quick single-file edits, one-off commands and the final integration in this thread.',
-    '- Prefer these types over the built-in Explore, Plan and general-purpose agents for the same kind of work.',
-    '- In plan mode, or whenever you are about to propose a plan or design, have the advisor draft or review it first and say in the plan that it did.',
-    '- Roles hand work to each other through you; sub-agents cannot see one another. A typical flow: researcher (facts from docs and the web) and explorer (facts from the codebase) in parallel -> advisor (plan from both) -> coder (implement) -> runner (verify). Paste the relevant findings, with their sources, into the next agent\'s brief instead of letting it rediscover them.',
-    '- Use the researcher whenever a step depends on how a library, API, tool or standard actually behaves and you are not certain (new versions, unfamiliar docs, breaking changes) before the advisor plans or the coder writes code against it. Treat its unverified items as open questions, not facts. If an advisor or coder reports that it lacks a fact, dispatch the researcher (or explorer) for it and then continue that step with the answer.',
+    '- Pick the cheapest tier that gets the task right the first time; when unsure between two, take the higher one. Needs insight -> complex; needs thoroughness -> careful.',
+    '- Delegate every step worth a brief of its own; keep only quick single-file edits, one-off commands and the final integration in this thread.',
+    '- Prefer these types over the built-in Explore, Plan and general-purpose agents.',
+    '- Say in the brief what kind of work it is and what to return. For a review, search, research or plan, write "do not edit files": no tier is locked to read-only.',
+    '- Sub-agents cannot see one another; you hand work between them. Gather facts first (from the project and from docs or the web, in parallel), then plan or design, then make the change, then check it. Paste the findings and their sources into the next brief.',
+    '- If a step depends on how a library, API, tool or standard behaves and you are not certain, have it looked up before anyone builds on it. Treat unverified items as open questions.',
     '- Start independent sub-agents in the same message so they run in parallel; wait for their results instead of redoing their work.',
-    '- One agent per task: never start a second agent of the same role on the same task while one is running, and never redo a review or search finished in this session unless the code changed since. Before each spawn, recall which agents are still running (background ones too, and after a context summary) and wait for them or message them with SendMessage instead. A duplicate spawn is denied with the agent it collides with.',
+    '- One agent per task: never start a second agent, of any tier, on the same task while one is running, and never redo a review or search finished in this session unless the code changed since. Before each spawn, recall which agents are still running (background ones too, and after a context summary) and wait for them or message them with SendMessage instead. A duplicate spawn is denied with the agent it collides with.',
     '- Review each piece once. Re-review only what changed after the review, and say what changed in the brief; never re-dispatch the same review batch.',
     '- Give each a self-contained brief (goal, files, what is already known, what to report back), since it does not see this conversation.',
     '- Check what a sub-agent reports yourself (read its diff or output) before you tell the user it is done; do not spawn another agent just to re-check the same work.',
-    '- If a spawn is denied because the user capped how many run at once or turned a role off, do that step yourself. If it is denied as a duplicate, do not do that work yourself either; wait for or reuse the other agent\'s result.',
+    '- If a spawn is denied because the user capped how many run at once or turned a tier off, do that step yourself. If it is denied as a duplicate, do not do that work yourself either; wait for or reuse the other agent\'s result.',
     '- When the user asks whether sub-agents are being used, answer from the Agent calls you actually made.',
   ].join('\n')
 }
@@ -553,48 +480,7 @@ async function refreshUsage($: EngineInterface) {
     contextPercent: u.context.percent,
     contextTokens: u.context.tokens,
     contextWindow: u.context.window,
-    costUsd: u.cost?.usd,
   }))
-}
-
-async function loadAccount($: EngineInterface): Promise<AccountInfo> {
-  let info: AccountInfo = { source: 'none' }
-  try {
-    const id = await $.session.identity()
-    if (id.deny === undefined) {
-      info = { source: 'identity', kind: id.kind, email: id.email, orgType: id.organizationType, verified: id.isVerified }
-    }
-  } catch {
-    // ไม่ใช่ mod ที่ org ติดตั้ง: อ่านจากไฟล์ config แทน
-  }
-  const dir = await $.env.get('CLAUDE_CONFIG_DIR')
-  const home = await $.env.get('HOME')
-  const paths = [dir ? `${dir}/.claude.json` : '', home ? `${home}/.claude.json` : ''].filter(Boolean)
-  for (const path of paths) {
-    try {
-      const json: unknown = JSON.parse(await $.fs.read(path))
-      const a = isObj(json) && isObj(json.oauthAccount) ? json.oauthAccount : undefined
-      if (!a) continue
-      const str = (k: string) => (typeof a[k] === 'string' ? (a[k] as string) : undefined)
-      info = {
-        ...info,
-        source: info.source === 'identity' ? 'identity' : 'file',
-        name: str('displayName') ?? str('fullName'),
-        email: info.email ?? str('emailAddress'),
-        org: str('organizationName'),
-        orgType: info.orgType ?? str('organizationType'),
-        role: str('organizationRole') ?? str('workspaceRole'),
-        billing: str('billingType'),
-        seat: str('seatTier'),
-        tier: str('userRateLimitTier') ?? str('organizationRateLimitTier'),
-        extraUsage: typeof a.hasExtraUsageEnabled === 'boolean' ? a.hasExtraUsageEnabled : undefined,
-      }
-      break
-    } catch {
-      // ไฟล์ไม่มีหรืออ่านไม่ได้: ลองไฟล์ถัดไป
-    }
-  }
-  return info
 }
 
 const isNoSurface = (reason: string) => reason.startsWith('no-surface')
@@ -609,18 +495,95 @@ async function closePane($: EngineInterface) {
   await update($, paneOpenAtom, () => false)
 }
 
+// ---------- remote control ----------
+
+/** child ของ `claude remote-control`; อยู่ได้เท่าที่ module นี้ยังโหลดอยู่ */
+let remoteChild: { return: (v: never) => unknown } | undefined
+
+async function startRemote($: EngineInterface) {
+  if (remoteChild) return
+  const child = $.process.spawn({ argv: ['claude', 'remote-control'] })
+  child.result?.catch(() => undefined) // ปิดกลางทาง = reject เสมอ ไม่ใช่ความผิดพลาด
+  remoteChild = child as unknown as typeof remoteChild
+  const mine = remoteChild
+  await update($, remoteAtom, (): RemoteState => ({ status: 'starting' }))
+  void (async () => {
+    let out = ''
+    let failed = ''
+    try {
+      for await (const { text } of child) {
+        out = (out + text).slice(-8000)
+        // eslint-disable-next-line no-control-regex
+        const url = /https:\/\/claude\.ai\/[^\s\x07\x1b]+(?=[\s\x07\x1b])/.exec(out)?.[0]
+        if (url && remoteChild === mine) {
+          await update($, remoteAtom, (r): RemoteState => (r.url === url ? r : { status: 'on', url }))
+        }
+      }
+    } catch (err) {
+      failed = String((err as Error)?.message ?? err)
+    }
+    // กดปิดเอง: stopRemote จัดสถานะไปแล้ว
+    if (remoteChild !== mine) return
+    remoteChild = undefined
+    // eslint-disable-next-line no-control-regex
+    const last = out.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split(/[\r\n]+/).map(l => l.trim()).filter(Boolean).pop()
+    await update($, remoteAtom, (): RemoteState => ({ status: 'error', detail: (failed || last || 'หยุดทำงานโดยไม่บอกสาเหตุ').slice(0, 200) }))
+  })()
+}
+async function stopRemote($: EngineInterface) {
+  const child = remoteChild
+  remoteChild = undefined
+  await update($, remoteAtom, (): RemoteState => ({ status: 'off' }))
+  await child?.return(undefined as never)
+}
+
 // ---------- register ----------
+
+/** ปุ่มรูปที่แผงกับแถบใช้ร่วมกัน; ที่ใส่รูปในปุ่มไม่ได้จะเป็นปุ่มข้อความ */
+function widgets(els: Elements[keyof Elements], surface: string) {
+  const { Box, Button } = els
+  // terminal มี Svg ในตารางแต่วาดเป็นกล่องว่าง
+  const Svg = surface !== 'terminal' && 'Svg' in els ? els.Svg : undefined
+  const svg = (source: string, alt: string, width?: number, height?: number) =>
+    Svg ? <Svg source={source} alt={alt} width={width} height={height} /> : null
+  // Claude Code รุ่นเก่า (เช่น 2.1.325) ไม่รับ Svg ในปุ่มและทิ้งทั้งแผง: ลองก่อน ไม่ได้ก็ใช้ข้อความ
+  const canIcon = (() => {
+    try {
+      return Svg !== undefined && Boolean(<Button key="probe" label="-" onPress={() => {}}>{svg(ICON_GEAR, '-', 18, 18)}</Button>)
+    } catch {
+      return false
+    }
+  })()
+  // แอปตัดกรอบปุ่มให้เฉพาะปุ่ม plain ที่ข้างในเป็น Box (card); ใช้ได้เมื่อ canIcon เท่านั้น
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const bareBtn = (key: string, label: string, onPress: () => Promise<unknown>, children: any) => (
+    <Button key={key} label={label} plain onPress={onPress}>
+      <Box flexDirection="column">{children}</Box>
+    </Button>
+  )
+  const iconBtn = (key: string, label: string, icon: string, onPress: () => Promise<unknown>) =>
+    canIcon ? (
+      bareBtn(key, label, onPress, svg(icon, label, 22, 22))
+    ) : (
+      <Button key={key} variant="secondary" onPress={onPress}>
+        {label}
+      </Button>
+    )
+  /** label = สิ่งที่จะเกิดเมื่อกด ใช้เป็นชื่อปุ่มและเป็นข้อความเมื่อวาดสวิตช์ไม่ได้ */
+  const switchBtn = (key: string, status: RemoteState['status'], label: string, onPress: () => Promise<unknown>) =>
+    canIcon ? (
+      bareBtn(key, label, onPress, svg(switchSvg(status), '', 40, 24))
+    ) : (
+      <Button key={key} variant={status === 'off' ? 'primary' : 'secondary'} dimColor={status === 'on'} onPress={onPress}>
+        {label}
+      </Button>
+    )
+  return { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn }
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    const storedCfg = await $.store.get('config-2')
-    const cfg: Config = isObj(storedCfg)
-      ? {
-          ...DEFAULT_CONFIG,
-          ...(storedCfg as Partial<Config>),
-          roles: { ...DEFAULT_CONFIG.roles, ...((storedCfg as Partial<Config>).roles ?? {}) },
-        }
-      : DEFAULT_CONFIG
+    const cfg = parseConfig(await $.store.get('config-2'))
     await update($, configAtom, () => cfg)
 
     const storedModels = await $.store.get('model-usage-1')
@@ -629,10 +592,11 @@ export const register: Register = on => {
     await update($, dedupedAtom, () => 0)
     inflight = []
     sessionStartedAt = await $.clock.now()
+    // โหลดใหม่ = engine ปิด child ตัวเก่าไปแล้ว
+    await update($, remoteAtom, () => ({ status: 'off' }))
 
     const storedRuns = await $.store.get('runs-2')
     if (Array.isArray(storedRuns)) {
-      const now = await $.clock.now()
       await update($, runsAtom, () =>
         (storedRuns as Run[]).map(r => (r.status === 'running' ? { ...r, status: 'unknown' as const } : r)),
       )
@@ -642,6 +606,12 @@ export const register: Register = on => {
       name: 'subagents',
       description: 'เปิด/ปิดแผง sub-agents (on/off = เปิดปิดการใช้ sub-agents, band = ซ่อน/แสดงแถบเหนือช่องพิมพ์)',
       argumentHint: '[on|off|band]',
+    })
+    $.clock.every(1000, () => {
+      void (async () => {
+        const at = await $.clock.now()
+        if ((await read($, runsAtom)).some(r => isLive(r, at))) await update($, tickAtom, () => at)
+      })()
     })
     let notice = ''
     for (const role of ROLES) {
@@ -664,19 +634,17 @@ export const register: Register = on => {
     await update($, noticeAtom, () => notice)
 
     await refreshUsage($).catch(() => undefined)
-    const acct = await loadAccount($).catch((): AccountInfo => ({ source: 'none' }))
-    await update($, accountAtom, () => acct)
     return next(e)
   })
 
   on('command.run', { command: 'subagents' }, async ($, e) => {
     const arg = String(e.args ?? '').trim().toLowerCase()
     if (arg === 'on' || arg === 'off') {
-      await setConfig($, c => ({ ...c, enabled: arg === 'on' }))
+      await setConfig($, { enabled: arg === 'on' })
       return { text: arg === 'on' ? 'sub-agents: เปิดใช้งานแล้ว' : 'sub-agents: ปิดแล้ว Claude จะทำงานเองใน thread หลัก' }
     }
     if (arg === 'band') {
-      const v = await setConfig($, c => ({ ...c, bandHidden: !c.bandHidden }))
+      const v = await setConfig($, { bandHidden: !(await read($, configAtom)).bandHidden })
       return { text: v.bandHidden ? 'ซ่อนแถบ sub-agents เหนือช่องพิมพ์แล้ว' : 'แสดงแถบ sub-agents เหนือช่องพิมพ์แล้ว' }
     }
     if (await read($, paneOpenAtom)) {
@@ -712,7 +680,6 @@ export const register: Register = on => {
       contextPercent: e.context.percent,
       contextTokens: e.context.tokens,
       contextWindow: e.context.window,
-      costUsd: e.cost?.usd,
     }))
     return next(e)
   })
@@ -740,7 +707,7 @@ export const register: Register = on => {
 
     const cfg = await read($, configAtom)
     const now = await $.clock.now()
-    const role = roleOf(e.subagentType, `${e.description} ${e.prompt.slice(0, 400)}`)
+    const role = roleOf(e.subagentType)
     const rule = role ? cfg.roles[role] : undefined
     const base: Run = {
       agentId: '',
@@ -751,10 +718,7 @@ export const register: Register = on => {
       background: e.background,
       startedAt: now,
       status: 'running',
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
+      ...NO_TOKENS,
       turns: 0,
       durationMs: 0,
     }
@@ -763,26 +727,33 @@ export const register: Register = on => {
 
     if (!cfg.enabled) return deny('ผู้ใช้ปิด sub-agents ไว้ ให้ทำงานนี้เองใน thread หลัก')
     if (role && rule && !rule.enabled && e.subagentType.startsWith(AGENT_PREFIX)) {
-      return deny(`ผู้ใช้ปิด role ${ROLE_BY_ID[role].name} ไว้ ให้ทำงานนี้เองหรือใช้ role อื่น`)
+      return deny(`ผู้ใช้ปิดระดับ ${ROLE_BY_ID[role].name} ไว้ ให้ทำงานนี้เองหรือใช้ระดับอื่น`)
     }
+    const key = taskKey(e.description, e.prompt)
+    // agent ลูกที่ sub-agent แตกเอง: ไม่เทียบ (ปัญหางานซ้ำเกิดที่ thread หลัก และลูกส่งข้อความหา agent สายอื่นไม่ได้)
+    const guard = !e.fork && e.parentAgentId === undefined
+    let model = e.model
+    if (!e.fork && rule && rule.enabled) {
+      model = rule.model === 'inherit' ? e.parentModel : rule.model
+      if (cfg.saverAt > 0) {
+        const five = freshLimits((await read($, usageAtom)).limits, now).find(l => l.kind === 'five_hour')
+        if (five && five.percent >= cfg.saverAt) model = 'claude-haiku-5-5'
+      }
+    }
+
+    const agents = guard ? await liveAgents($, await read($, runsAtom), now) : []
+    const runs = await read($, runsAtom)
+    // ตรวจ + จองช่องแบบ synchronous (ห้ามมี await คั่น) เพื่อให้ call ที่มาพร้อมกันเห็นกัน
     if (cfg.maxParallel > 0) {
-      const running = (await read($, runsAtom)).filter(r => isLive(r, now)).length
+      const running = new Set([...runs.filter(r => isLive(r, now)).map(r => r.agentId), ...inflight.map(x => x.id)]).size
       if (running >= cfg.maxParallel) {
         return deny(`มี sub-agents ทำงานอยู่ ${running} ตัว ครบจำนวนที่ผู้ใช้อนุญาตแล้ว รอให้ตัวที่ทำอยู่เสร็จก่อน`)
       }
     }
-
-    const key = taskKey(e.description, e.prompt)
-    // agent ลูกที่ sub-agent แตกเอง: ไม่เทียบ (ปัญหางานซ้ำเกิดที่ thread หลัก และลูกส่งข้อความหา agent สายอื่นไม่ได้)
-    const guard = !e.fork && e.parentAgentId === undefined
-    let slot: string | undefined
     if (guard) {
-      const runs = await read($, runsAtom)
-      const live = await liveAgents($, runs, now)
-      // ตรวจ + จองช่องแบบ synchronous (ห้ามมี await คั่น) เพื่อให้ call ที่มาพร้อมกันเห็นกัน
       const dup = findDuplicate(
         { type: e.subagentType, description: e.description, key },
-        [...live, ...inflight],
+        [...agents, ...inflight],
         runs,
         now,
         sessionStartedAt,
@@ -796,30 +767,39 @@ export const register: Register = on => {
         await update($, dedupedAtom, n => n + 1)
         return deny(duplicateReason(dup, now))
       }
-      slot = `inflight-${++inflightSeq}`
-      inflight.push({ id: slot, description: e.description, type: e.subagentType, status: 'pending', key })
     }
-
-    let model = e.model
-    if (!e.fork && rule && rule.enabled) {
-      model = rule.model === 'inherit' ? e.parentModel : rule.model
-      if (cfg.saverAt > 0) {
-        const five = (await read($, usageAtom)).limits.find(l => l.kind === 'five_hour')
-        if (five && five.percent >= cfg.saverAt) model = 'claude-haiku-5-5'
-      }
-    }
+    const slot = { id: `inflight-${++inflightSeq}`, description: e.description, type: e.subagentType, status: 'pending', key }
+    inflight.push(slot)
 
     let res: Awaited<ReturnType<typeof next>>
     try {
       res = await next({ ...e, model })
       if (res.deny === undefined && res.agentId !== undefined) {
         const agentId = res.agentId
-        await setRuns($, runs => [...runs, { ...base, agentId, model: res.model, key }])
+        slot.id = agentId // ช่วงที่อยู่ทั้งใน inflight และประวัติ นับเป็นตัวเดียว
+        await putRun($, agentId, () => ({ ...base, agentId, model: res.model ?? model ?? '', key }))
       }
     } finally {
-      if (slot) inflight = inflight.filter(x => x.id !== slot)
+      inflight = inflight.filter(x => x !== slot)
     }
     return res
+  })
+
+  // token สดระหว่าง turn: พักไว้ใน pending ไม่เขียน store ทุก step; จบ turn แล้วใช้ยอดรวมของ turn แทน จึงไม่นับซ้ำ
+  on('turn.step', async function* ($, e, next) {
+    const id = e.agentId
+    const edit = (fn: (r: Run) => Run) => update($, runsAtom, runs => runs.map(r => (r.agentId === id ? fn(r) : r)))
+    // ตัวที่จบไปแล้วแต่ถูกเรียกให้ทำต่อ กลับมานับว่ากำลังทำ
+    if (id !== undefined && (await read($, runsAtom)).some(r => r.agentId === id && r.status !== 'running')) {
+      const now = await $.clock.now()
+      await edit(r => ({ ...r, status: 'running', resumedAt: now, endedAt: undefined }))
+    }
+    const result = yield* next(e)
+    const u = result.usage
+    if (id !== undefined && u) {
+      await edit(r => ({ ...r, model: u.model, pending: addTokens(r.pending ?? NO_TOKENS, toTokens(u)) }))
+    }
+    return result
   })
 
   // เก็บ token ของแต่ละ sub-agent ทุกครั้งที่ loop ของมันจบ turn
@@ -833,44 +813,30 @@ export const register: Register = on => {
       return result
     }
     const status: Run['status'] = e.reason === 'answer' ? 'done' : e.reason === 'aborted' ? 'aborted' : 'failed'
-    await setRuns($, runs => {
-      const list: Run[] = runs.some(r => r.agentId === id)
-        ? runs
-        : [
-            ...runs,
-            {
-              agentId: id,
-              role: 'other',
-              type: '?',
-              description: '',
-              model: u?.model ?? '',
-              background: false,
-              startedAt: now - e.durationMs,
-              status: 'running',
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-              turns: 0,
-              durationMs: 0,
-            },
-          ]
-      return list.map(r =>
-        r.agentId !== id
-          ? r
-          : {
-              ...r,
-              model: u?.model ?? r.model,
-              input: r.input + (u?.input_tokens ?? 0),
-              output: r.output + (u?.output_tokens ?? 0),
-              cacheRead: r.cacheRead + (u?.cache_read_input_tokens ?? 0),
-              cacheWrite: r.cacheWrite + (u?.cache_creation_input_tokens ?? 0),
-              turns: r.turns + 1,
-              durationMs: r.durationMs + e.durationMs,
-              endedAt: now,
-              status,
-            },
-      )
+    await putRun($, id, found => {
+      const r: Run = found ?? {
+        agentId: id,
+        role: 'other',
+        type: '?',
+        description: '',
+        model: '',
+        background: false,
+        startedAt: now - e.durationMs,
+        status: 'running',
+        ...NO_TOKENS,
+        turns: 0,
+        durationMs: 0,
+      }
+      return {
+        // turn ที่ถูกหยุดกลางทางอาจไม่มียอดรวม: ใช้ยอดที่นับสดไว้
+        ...addTokens(r, u ? toTokens(u) : (r.pending ?? NO_TOKENS)),
+        pending: undefined,
+        model: u?.model ?? r.model,
+        turns: r.turns + 1,
+        durationMs: r.durationMs + e.durationMs,
+        endedAt: now,
+        status,
+      }
     })
     return result
   })
@@ -881,30 +847,25 @@ export const register: Register = on => {
     if (e.props.hasSurvey) return next(e)
     const cfg = await read($, configAtom)
     if (cfg.bandHidden) return next(e)
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const els = $.ui.resolve(e)
+    const { Box, Text, Button } = els
+    const { canIcon, switchBtn } = widgets(els, e.surface)
     const usage = await read($, usageAtom)
     const paneOpen = await read($, paneOpenAtom)
-    const five = usage.limits.find(l => l.kind === 'five_hour')
+    const five = freshLimits(usage.limits, await $.clock.now()).find(l => l.kind === 'five_hour')
     return (
       <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
-        {/* ซ้าย: สถานะและตัวสวิตช์ของ sub-agents เอง */}
-        <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-          <Text>
-            <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '●' : '○'}</Text>
-            <Text bold> sub-agents</Text>
-            <Text dimColor> · {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>
-          </Text>
-          <Button
-            key="band:toggle"
-            variant={cfg.enabled ? 'secondary' : 'primary'}
-            dimColor={cfg.enabled}
-            onPress={() => setConfig($, c => ({ ...c, enabled: !c.enabled }))}>
-            {cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents'}
-          </Button>
-          {five && <Text dimColor>· usage 5 ชม. {Math.round(five.percent)}%</Text>}
-        </Box>
-        {/* ขวา: ปุ่มเกี่ยวกับการแสดงผล เรียงจากแผงไปแถบ; ปุ่มซ่อนแถบอยู่ขวาสุดคนเดียว */}
+        <Text>
+          {canIcon ? null : <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>}
+          <Text bold>sub-agents</Text>
+          {canIcon ? null : <Text dimColor> · {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>}
+          {five ? <Text dimColor> · usage 5 ชม. {Math.round(five.percent)}%</Text> : null}
+        </Text>
+        {/* ขวา: สวิตช์ แล้วปุ่มแสดงผล; ปุ่มซ่อนแถบอยู่ขวาสุดคนเดียว */}
         <Box flexDirection="row" gap={1} alignItems="center">
+          {switchBtn('band:toggle', cfg.enabled ? 'on' : 'off', cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () =>
+            setConfig($, { enabled: !cfg.enabled }),
+          )}
           {/* แผงเปิดอยู่ = ไม่ต้องมีปุ่ม (ปิดได้จากปุ่มปิดของแผงเอง); ปิดอยู่ถึงแสดงปุ่มเปิด */}
           {!paneOpen && (
             <Button key="band:pane" variant="primary" onPress={() => openPane($)}>
@@ -923,38 +884,30 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
-    const { Box, Text, Button, Select } = els
-    const Svg = 'Svg' in els ? els.Svg : undefined
+    const { Box, Text, Button, Select, Link } = els
+    const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn } = widgets(els, e.surface)
     // ธีมมืดแบบการ์ด (แบบที่ 3) วาดบนพื้นที่มี Svg; terminal คงหน้าตาเดิม
     const rich = Svg !== undefined
     const tab = await read($, tabAtom)
     const cfg = await read($, configAtom)
     const runs = await read($, runsAtom)
     const usage = await read($, usageAtom)
-    const acct = await read($, accountAtom)
+    const picker = await read($, pickerAtom)
+    const remote = await read($, remoteAtom)
     const range = await read($, rangeAtom)
     const notice = await read($, noticeAtom)
     const deduped = await read($, dedupedAtom)
     const storedDays = await read($, modelUsageAtom)
     const sessionDays = await read($, sessionModelsAtom)
     const mainDays = range === 'session' ? sessionDays : storedDays
+    await read($, tickAtom)
     const now = await $.clock.now()
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
     const barW = Math.max(8, Math.min(20, cols - 26))
     const live = runs.filter(r => isLive(r, now))
 
-    // การ์ดและตัวอักษรใช้สีตามธีมของแอป (สว่าง/มืดตามที่ผู้ใช้ตั้ง)
-    const txt = undefined
-    const mut = undefined
     // ข้อความรอง: rich ใช้สีเทาฟ้า, terminal ใช้ dim แบบเดิม
     const dimP = { dimColor: true as const }
-
-    const lbl = (s: string) => s
-
-    const svg = (source: string, alt: string, width?: number, height?: number) =>
-      Svg ? <Svg source={source} alt={alt} width={width} height={height} /> : null
-    // ปุ่ม native ของแอปใช้สีตามธีมแอป: บนพื้นมืดใช้ primary (พื้นทึบ ตัวขาว) ทุกปุ่ม แล้วใช้ dim แยกตัวรอง
-    const variant = (main: boolean): 'primary' | 'secondary' => (main ? 'primary' : 'secondary')
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const card = (key: string, children: any, marginTop = 1) =>
@@ -982,7 +935,7 @@ export const register: Register = on => {
         <Box flexDirection="column" flexGrow={1} flexShrink={1}>
           <Box flexDirection="row" alignItems="center" gap={1}>
             {icon && svg(icon, title, 18, 18)}
-            <Text bold color={txt}>
+            <Text bold>
               {title}
             </Text>
           </Box>
@@ -997,7 +950,7 @@ export const register: Register = on => {
     const field = (key: string, label: any, control: any, hint?: string) => (
       <Box key={key} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
         <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-          {typeof label === 'string' ? <Text color={txt}>{label}</Text> : label}
+          {typeof label === 'string' ? <Text>{label}</Text> : label}
           {hint ? <Text {...dimP}>{hint}</Text> : null}
         </Box>
         <Box flexDirection="row" gap={1} flexShrink={0} justifyContent="flex-end">
@@ -1024,9 +977,9 @@ export const register: Register = on => {
           <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
             <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
               {icon && svg(icon, label, 18, 18)}
-              <Text color={txt}>{label}</Text>
+              <Text>{label}</Text>
             </Box>
-            <Text bold color={txt}>
+            <Text bold>
               {value}
             </Text>
           </Box>
@@ -1038,11 +991,11 @@ export const register: Register = on => {
       <Box key={key} flexDirection="row">
         <Box width={LABEL_W} flexShrink={0} flexDirection="row" alignItems="center" gap={1}>
           {icon && svg(icon, label, 18, 18)}
-          <Text color={txt}>{label}</Text>
+          <Text>{label}</Text>
         </Box>
         <Box flexDirection="column" flexGrow={1} flexShrink={1}>
           <Text color={color}>{bar(pct, barW)}</Text>
-          <Text color={txt}>
+          <Text>
             <Text bold>{value}</Text>
             {sub ? <Text {...dimP}> · {sub}</Text> : null}
           </Text>
@@ -1051,7 +1004,12 @@ export const register: Register = on => {
       </Box>
       )
 
-    const statusLine = (
+    const statusLine = canIcon ? (
+      <Text>
+        <Text bold>sub-agents</Text>
+        <Text {...dimP}> v{VERSION}</Text>
+      </Text>
+    ) : (
       <Text>
         <Text color={cfg.enabled ? (rich ? DARK.green : 'success') : 'inactive'}>{cfg.enabled ? '●' : '○'}</Text>
         <Text bold> {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>
@@ -1059,58 +1017,31 @@ export const register: Register = on => {
       </Text>
     )
 
-    // ส่วนหัว: โลโก้ + ปุ่มเปิด/ปิด, แล้วสถานะ
+    // ส่วนหัว: ชื่อ + สวิตช์ + ปุ่มตั้งค่า (icon)
     const status = (
       <Box flexDirection="column">
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap={rich ? 'nowrap' : 'wrap'} gap={1}>
-          {rich ? (
-            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
-              {svg(LOGO_MARK, 'Claude', 24, 24)}
-              <Text bold>Claude</Text>
-            </Box>
-          ) : null}
-          {!rich && statusLine}
-          <Button
-            key="master"
-            variant={variant(!cfg.enabled)}
-            dimColor={cfg.enabled}
-            onPress={() => setConfig($, c => ({ ...c, enabled: !c.enabled }))}
-          >
-            {lbl(cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents')}
-          </Button>
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
+          {statusLine}
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            {switchBtn('master', cfg.enabled ? 'on' : 'off', cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () =>
+              setConfig($, { enabled: !cfg.enabled }),
+            )}
+            {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, () => update($, tabAtom, (): Tab => 'settings'))}
+          </Box>
         </Box>
-        {rich && statusLine}
-        {cfg.enabled && live.length > 0 && <Text {...dimP}>ทำงานอยู่ {live.length} ตัว</Text>}
         {deduped > 0 && <Text {...dimP}>กันงานซ้ำแล้ว {deduped} ครั้งใน session นี้</Text>}
         {notice && <Text color="warning">⚠ {notice}</Text>}
       </Box>
     )
 
-    const tabRow = (
-      <Box flexDirection="row" gap={1} flexWrap="wrap">
-        {(
-          [
-            { id: 'models', label: 'โมเดล', hotkey: '1' },
-            { id: 'agents', label: 'sub-agents', hotkey: '2' },
-            { id: 'roles', label: 'ตั้งค่า', hotkey: '3' },
-          ] as const
-        ).map(t => (
-          <Button
-            key={`tab:${t.id}`}
-            hotkey={t.hotkey}
-            variant={variant(t.id === tab)}
-            dimColor={rich && t.id !== tab}
-            onPress={() => update($, tabAtom, (): Tab => t.id)}
-          >
-            {lbl(t.label)}
-          </Button>
-        ))}
+    const settingsHead = (
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+        <Text bold>ตั้งค่า</Text>
+        {iconBtn('back', 'กลับ', ICON_BACK, () => update($, tabAtom, (): Tab => 'main'))}
       </Box>
     )
-    const tabs = <Box marginTop={1}>{tabRow}</Box>
 
     const data = (() => {
-      const plan = planName(acct)
       const startOfToday = startOfDay(now)
       const from =
         range === 'session' ? usage.startedAt : range === 'today' ? startOfToday : range === 'week' ? now - 7 * 86_400_000 : 0
@@ -1128,7 +1059,9 @@ export const register: Register = on => {
       }
       const roleRows = [...byRole.entries()].sort((a, b) => b[1].tok - a[1].tok)
       const maxTok = Math.max(1, ...roleRows.map(([, g]) => g.tok))
-      const recent = [...list].reverse().slice(0, 15)
+      // หน้าหลักแสดงของวันนี้เสมอ ไม่ตามช่วงเวลาที่เลือกในหน้าตั้งค่า
+      const todays = runs.filter(r => r.status !== 'denied' && (r.startedAt >= startOfToday || isLive(r, now)))
+      const recent = [...todays].reverse().slice(0, 15)
 
       // token แยกตามโมเดล: thread หลัก (เก็บรายวัน) + sub-agents (จาก runs)
       const byModel = new Map<string, { main: number; sub: number }>()
@@ -1138,126 +1071,148 @@ export const register: Register = on => {
         byModel.set(k, g)
         return g
       }
-      for (const d of mainDays) if (range === 'session' || d.at + DAY_MS > from) slot(d.model).main += modelTok(d)
+      for (const d of mainDays) if (range === 'session' || d.at + DAY_MS > from) slot(d.model).main += sumTok(d)
       for (const r of counted) slot(r.model).sub += totalTok(r)
       const modelRows = [...byModel.entries()].sort((x, y) => y[1].main + y[1].sub - (x[1].main + x[1].sub))
       const maxModelTok = Math.max(1, ...modelRows.map(([, g]) => g.main + g.sub))
-      return { plan, list, counted, roleRows, maxTok, recent, modelRows, maxModelTok }
+      return { counted, roleRows, maxTok, todayCount: todays.length, recent, modelRows, maxModelTok }
     })()
-    const { plan, counted, roleRows, maxTok, recent, modelRows, maxModelTok } = data
+    const { counted, roleRows, maxTok, todayCount, recent, modelRows, maxModelTok } = data
 
-    // ราย 5 ชม.: engine ส่งมาเฉพาะรอบที่มีข้อมูลล่าสุด พอรอบหมดและยังไม่มีข้อความใหม่ รอบนี้จะหายไป
-    // (หรือยังเป็นตัวเลขเก่าที่เลยเวลารีเซ็ตแล้ว) จึงแสดงเป็น 0% ไว้ให้เสมอเมื่อเป็นบัญชีที่มีขีดจำกัด
-    const limits = (() => {
-      if (usage.limits.length === 0) return usage.limits
-      const fresh = usage.limits.map(l =>
-        l.kind === 'five_hour' && l.resetsAt && Date.parse(l.resetsAt) <= now ? { ...l, percent: 0, resetsAt: undefined } : l,
-      )
-      return fresh.some(l => l.kind === 'five_hour')
-        ? fresh
-        : [{ kind: 'five_hour', percent: 0, resetsAt: undefined }, ...fresh]
-    })()
+    const limits = freshLimits(usage.limits, now)
 
-    // วงแหวน usage (rich) หรือแถบแบบเดิม (terminal)
-    const ringN = Math.max(1, limits.length + (usage.contextWindow > 0 ? 1 : 0))
-    const ringPx = ringN <= 3 ? 72 : 60
-    const limitGrad = (pct: number, kind: string): [string, string] =>
-      pct >= 90 ? [DARK.red, '#f87171'] : pct >= 70 ? [DARK.amber, '#fbbf24'] : kind === 'five_hour' ? ['#22c55e', '#86efac'] : ['#16a34a', '#a3e635']
-    const ring = (key: string, pct: number, value: string, label: string, grad: [string, string], sub?: string, extra?: string) => (
-      <Box key={key} flexDirection="column" alignItems="center" flexGrow={1} flexShrink={1}>
-        <Box position="relative" alignItems="center" justifyContent="center">
-          {svg(ringSvg(pct, '', ringPx, grad), `${label} ${value}`)}
-          <Box position="absolute" top={0} bottom={0} left={0} right={0} alignItems="center" justifyContent="center">
-            <Text bold>{value}</Text>
-          </Box>
+    // วงแหวนซ้อน: นอก 7 วัน, กลาง 5 ชม., ใน context (terminal วาดเป็นแถบสีเดียวกัน)
+    const limitRing = (kind: string, color: Color, ink: string) => {
+      const l = limits.find(x => x.kind === kind)
+      const [reset, left] = fmtReset(l?.resetsAt, now, kind === 'five_hour')
+      const sub = !l ? 'ไม่มีข้อมูล' : left ? `รีเซ็ต${left}` : reset || (kind === 'five_hour' ? 'ยังไม่เริ่มรอบใหม่' : '')
+      return { label: LIMIT_LABEL[kind] ?? kind, pct: l?.percent, color, ink, sub }
+    }
+    const rings = [
+      limitRing('seven_day', RING.week, '#ffffff'),
+      limitRing('five_hour', RING.five, '#042c53'),
+      {
+        label: 'Context',
+        pct: usage.contextWindow > 0 ? (usage.contextPercent ?? 0) : undefined,
+        color: RING.context,
+        ink: '#173404',
+        sub: usage.contextWindow > 0 ? `${fmtTok(usage.contextTokens ?? 0)} / ${fmtTok(usage.contextWindow)}` : 'ไม่มีข้อมูล',
+      },
+    ]
+    const pctText = (p: number | undefined) => (p === undefined ? '–' : `${Math.round(p)}%`)
+    // สีวงคงที่ จึงเตือนใกล้เต็มที่ข้อความแทน
+    const warnColor = (p: number | undefined): Color | undefined =>
+      p === undefined || p < 70 ? undefined : p >= 90 ? 'error' : 'warning'
+    const otherLimits = limits.filter(l => l.kind !== 'seven_day' && l.kind !== 'five_hour')
+    const usageRow = (key: string, label: string, pct: number | undefined, sub: string, color?: Color) => {
+      const warn = warnColor(pct)
+      return (
+        <Box key={key} flexDirection="row" justifyContent="space-between" gap={1}>
+          <Text>
+            {color ? <Text color={color}>● </Text> : null}
+            {label}
+            {color ? null : ` ${pctText(pct)}`}
+          </Text>
+          {warn ? <Text color={warn}>{sub}</Text> : <Text {...dimP}>{sub}</Text>}
         </Box>
-        <Text color={txt}>{label}</Text>
-        {sub ? <Text {...dimP}>{sub}</Text> : null}
-        {extra ? <Text {...dimP}>{extra}</Text> : null}
-      </Box>
-    )
+      )
+    }
 
     const rangeSelect = (
       <Select key="range" options={RANGE_OPTS} value={range} onSelect={v => update($, rangeAtom, () => v as HistoryRange)} />
     )
 
-    // ----- แท็บโมเดล: account + usage + การใช้ตามโมเดล -----
-    const modelsTab = () => (
+    // ----- หน้าหลัก: วงแหวน usage + Tasks -----
+    const mainPage = () => (
       <Box flexDirection="column">
-        {card(
-          'card:account',
-          <Box flexDirection="row" gap={2} alignItems="center">
-            {rich && svg(AVATAR_SVG, 'account', 44, 44)}
-            <Box flexDirection="column" flexShrink={1}>
-              {heading('Account')}
-              {acct.source === 'none' ? (
-                <Text {...dimP}>อ่านข้อมูล account ไม่ได้ (เช่น ใช้ API key หรือ cloud provider)</Text>
-              ) : (
-                <Box flexDirection="column" marginTop={rich ? 0 : 1}>
-                  <Text color={txt}>
-                    {acct.name ?? '-'}
-                    {plan && <Text color={rich ? DARK.claude : 'claude'}> · {plan}</Text>}
-                  </Text>
-                  {acct.email && <Text {...dimP}>{acct.email}</Text>}
-                  {acct.org && (
-                    <Text {...dimP}>
-                      {acct.org}
-                      {acct.role ? ` · ${acct.role}` : ''}
-                      {acct.extraUsage ? ' · extra usage เปิด' : ''}
-                    </Text>
-                  )}
-                </Box>
-              )}
-            </Box>
-          </Box>,
-        )}
-
         {card('card:usage', [
-          heading('Usage', undefined, ICON_USAGE),
-          limits.length === 0 ? <Text {...dimP}>ยังไม่มีข้อมูล (จะขึ้นหลัง Claude ตอบครั้งแรก)</Text> : null,
           rich ? (
-            <Box flexDirection="row" justifyContent="space-around" gap={1} flexWrap="wrap">
-              {limits.map(l => {
-                const [reset, left] = fmtReset(l.resetsAt, now, l.kind === 'five_hour')
-                return ring(`lim:${l.kind}`, l.percent, `${Math.round(l.percent)}%`, LIMIT_LABEL[l.kind] ?? l.kind, limitGrad(l.percent, l.kind), left || reset || (l.kind === 'five_hour' ? 'ยังไม่เริ่มรอบใหม่' : undefined))
-              })}
-              {usage.contextWindow > 0 &&
-                ring(
-                  'context',
-                  usage.contextPercent ?? 0,
-                  `${Math.round(usage.contextPercent ?? 0)}%`,
-                  'Context',
-                  [DARK.blue, '#60a5fa'],
-                  `${fmtTok(usage.contextTokens ?? 0)} / ${fmtTok(usage.contextWindow)}`,
-                )}
+            <Box flexDirection="row" justifyContent="center">
+              {svg(ringsSvg(rings), rings.map(r => `${r.label} ${pctText(r.pct)}`).join(', '), RINGS_PX, RINGS_PX)}
             </Box>
-          ) : (
-            <Box flexDirection="column" gap={1}>
-              {limits.map(l => {
-                const [reset, left] = fmtReset(l.resetsAt, now, l.kind === 'five_hour')
-                return meter(
-                  `lim:${l.kind}`,
-                  LIMIT_LABEL[l.kind] ?? l.kind,
-                  l.percent,
-                  `${Math.round(l.percent)}%`,
-                  l.percent >= 90 ? 'error' : l.percent >= 70 ? 'warning' : 'success',
-                  reset,
-                  left,
-                )
-              })}
-              {usage.contextWindow > 0 &&
-                meter(
-                  'context',
-                  'Context',
-                  usage.contextPercent ?? 0,
-                  `${Math.round(usage.contextPercent ?? 0)}%`,
-                  'suggestion',
-                  `${fmtTok(usage.contextTokens ?? 0)} จาก ${fmtTok(usage.contextWindow)} tokens`,
-                )}
-            </Box>
-          ),
+          ) : null,
+          <Box flexDirection="column">
+            {rings.map(r =>
+              rich
+                ? usageRow(`ring:${r.label}`, r.label, r.pct, r.sub, r.color)
+                : meter(`ring:${r.label}`, r.label, r.pct ?? 0, pctText(r.pct), r.color, r.sub),
+            )}
+            {otherLimits.map(l => {
+              const [reset, left] = fmtReset(l.resetsAt, now)
+              return usageRow(`lim:${l.kind}`, LIMIT_LABEL[l.kind] ?? l.kind, l.percent, left ? `รีเซ็ต${left}` : reset)
+            })}
+          </Box>,
         ])}
 
+        {card('card:history', [
+          heading('Tasks', undefined, undefined, (
+            <Text {...dimP}>
+              {live.length > 0 ? `กำลังทำ ${live.length} · ` : ''}วันนี้ {todayCount}
+            </Text>
+          )),
+          recent.length === 0 ? <Text {...dimP}>วันนี้ยังไม่มีงาน</Text> : null,
+          ...recent.map(r => {
+            const isOn = isLive(r, now)
+            const st = r.status === 'running' && !isOn ? 'unknown' : r.status
+            const [mark, color] = TASK_MARK[st]
+            return (
+              <Box key={`run:${r.agentId}`} flexDirection="row" alignItems={rich ? 'center' : 'flex-start'} gap={1}>
+                <Box flexShrink={0}>{rich ? svg(claudeSvg(st), STATUS_LABEL[st], 40, 38) : <Text color={color}>{mark}</Text>}</Box>
+                <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+                  <Text bold>{r.description || r.type}</Text>
+                  <Text {...dimP}>
+                    {modelName(r.model)} · {fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))} · {fmtTok(totalTok(r))} tokens
+                  </Text>
+                </Box>
+              </Box>
+            )
+          }),
+        ])}
+      </Box>
+    )
+
+    // ----- หน้าตั้งค่า -----
+    // Select รับแต่ข้อความ: ที่ใส่ icon ในปุ่มได้จึงใช้ปุ่ม icon ที่กางตัวเลือกใต้แถวแทน
+    const choice = (id: RoleId, what: 'model' | 'effort', name: string, icon: string) => {
+      const key: Picker = `${what}:${id}`
+      return bareBtn(key, name, () => update($, pickerAtom, (p): Picker => (p === key ? '' : key)), svg(icon, name, 22, 22))
+    }
+    const options = (id: RoleId, rule: RoleRule) => {
+      const what = picker === `model:${id}` ? 'model' : picker === `effort:${id}` ? 'effort' : undefined
+      if (!canIcon || !what || !rule.enabled) return null
+      const list =
+        what === 'model'
+          ? MODEL_OPTS.map(o => ({ ...o, icon: modelLook(o.label).icon }))
+          : EFFORT_OPTS.map(o => ({ ...o, icon: effortIcon(o.value) }))
+      return (
+        <Box key={`options:${id}`} flexDirection="row" flexWrap="wrap" gap={1}>
+          {list.map(o => (
+            bareBtn(
+              `pick:${what}:${o.value}`,
+              o.value === rule[what] ? `${o.label} (ใช้อยู่)` : o.label,
+              async () => {
+                await setRole($, id, { [what]: o.value })
+                await update($, pickerAtom, (): Picker => '')
+              },
+              <Box
+                flexDirection="column"
+                alignItems="center"
+                paddingX={1}
+                backgroundColor={o.value === rule[what] ? PICKED : undefined}
+              >
+                {svg(o.icon, '', 18, 18)}
+                <Text>{o.label}</Text>
+              </Box>,
+            )
+          ))}
+        </Box>
+      )
+    }
+
+    const remoteOn = remote.status === 'on' || remote.status === 'starting'
+    const toggleRemote = () => (remoteOn ? stopRemote($) : startRemote($))
+    const settingsPage = () => (
+      <Box flexDirection="column">
         {card('card:models', [
           heading('การใช้ตามโมเดล', `รวม ${fmtTok(modelRows.reduce((t, [, g]) => t + g.main + g.sub, 0))} tokens`, ICON_CUBE, rangeSelect),
           modelRows.length === 0 ? <Text {...dimP}>ยังไม่มีข้อมูลในช่วงนี้ (เริ่มนับตั้งแต่ติดตั้งเวอร์ชันนี้)</Text> : null,
@@ -1281,132 +1236,82 @@ export const register: Register = on => {
           ) : null,
         ])}
 
-        <Box flexDirection="row" gap={1} marginTop={1}>
-          <Button
-            key="refresh"
-            variant="secondary"
-            dimColor
-            onPress={async () => {
-              await refreshUsage($)
-              const a = await loadAccount($)
-              await update($, accountAtom, () => a)
-            }}
-          >
-            {lbl('รีเฟรช')}
-          </Button>
-        </Box>
-      </Box>
-    )
-
-    // ----- แท็บ sub-agents: การใช้ + ประวัติ -----
-    const agentsTab = () => (
-      <Box flexDirection="column">
-        {card('card:agentUse', [
+        {card('card:remote', [
           heading(
-            'การใช้ sub-agents',
-            `${counted.length} ครั้ง · ${fmtTok(counted.reduce((s, r) => s + totalTok(r), 0))} tokens`,
-            ICON_USAGE,
-            rangeSelect,
+            'Remote control',
+            remote.status === 'on'
+              ? 'เปิดอยู่ในโฟลเดอร์นี้ · หยุดเองเมื่อปิด session'
+              : remote.status === 'starting'
+                ? 'กำลังเปิด…'
+                : 'เริ่มงานบนเครื่องนี้จากมือถือหรือ claude.ai/code',
+            undefined,
+            switchBtn('remote', remote.status, remoteOn ? 'ปิด Remote control' : 'เปิด Remote control', toggleRemote),
           ),
-          roleRows.length > 0 ? (
-            <Box flexDirection="column" gap={1}>
-              {roleRows.map(([k, g]) =>
-                meter(`role:${k}`, k, (g.tok / maxTok) * 100, fmtTok(g.tok), 'claude', `${g.n} ครั้ง · ${[...g.models].join(', ')}`, undefined, undefined, [
-                  DARK.accent,
-                  '#a78bfa',
-                ]),
-              )}
-            </Box>
-          ) : null,
+          remote.url ? <Link href={remote.url} label="เปิดลิงก์" /> : null,
+          remote.status === 'error' ? <Text color="error">เปิดไม่ได้: {remote.detail}</Text> : null,
         ])}
 
-        {card('card:history', [
-          heading('ประวัติล่าสุด', recent.length > 0 ? `${recent.length} รายการล่าสุด` : undefined),
-          recent.length === 0 ? <Text {...dimP}>ยังไม่มี sub-agents ในช่วงนี้</Text> : null,
-          ...recent.map(r => {
-            const isOn = isLive(r, now)
-            const st = r.status === 'running' && !isOn ? 'unknown' : r.status
-            const stColor = rich
-              ? st === 'running'
-                ? DARK.blue
-                : st === 'done'
-                  ? DARK.green
-                  : st === 'failed'
-                    ? DARK.red
-                    : DARK.muted
-              : st === 'running'
-                ? 'suggestion'
-                : st === 'done'
-                  ? 'success'
-                  : st === 'failed'
-                    ? 'error'
-                    : 'inactive'
-            return (
-              <Box key={`run:${r.agentId}`} flexDirection="column">
-                <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-                  <Text color={txt}>
-                    <Text bold>{roleLabel(r.role)}</Text>
-                    <Text {...dimP}> · {modelName(r.model)}</Text>
-                  </Text>
-                  <Text color={stColor}>{STATUS_LABEL[st]}</Text>
-                </Box>
-                <Text color={txt}>{r.description || r.type}</Text>
-                <Text {...dimP}>
-                  {range === 'week' || range === 'all' ? `${fmtDay(r.startedAt)} ` : ''}
-                  {timeTh(r.startedAt)} · {fmtDur(r.durationMs || (isOn ? now - r.startedAt : 0))} · {fmtTok(totalTok(r))} tokens
-                </Text>
-                <Text {...dimP}>
-                  {`in ${fmtTok(r.input)} · cache ${fmtTok(r.cacheRead + r.cacheWrite)} · out ${fmtTok(r.output)}`}
-                </Text>
-              </Box>
-            )
-          }),
-        ])}
-        <Box flexDirection="row" gap={1} marginTop={1}>
-          <Button key="clear" variant="secondary" dimColor onPress={() => setRuns($, () => [])}>
-            {lbl('ล้างประวัติ')}
-          </Button>
-        </Box>
-      </Box>
-    )
-
-    // ----- ตั้งค่า role: แถวละ role กระชับ ๆ -----
-    const roles = () => (
-      <Box flexDirection="column" marginTop={rich ? 0 : 1}>
         {card('card:roles', [
-          heading('Role', 'กดชื่อเพื่อเปิด/ปิด · เลือกโมเดลและ effort ของแต่ละ role'),
+          heading('ระดับงาน', 'Claude เลือกตามความยาก'),
           <Box flexDirection="column" gap={1}>
             {ROLES.map(def => {
               const rule = cfg.roles[def.id]
-              return field(
-                `row:${def.id}`,
-                <Box flexDirection="row">
-                    <Button key={`en:${def.id}`} plain onPress={() => setRole($, def.id, { enabled: !rule.enabled })}>
-                      <Text color={rule.enabled ? (rich ? DARK.green : 'success') : 'inactive'}>{rule.enabled ? '●' : '○'}</Text>
-                      <Text bold={rule.enabled} dimColor={!rich && !rule.enabled} color={rich ? (rule.enabled ? txt : mut) : undefined}>
-                        {' '}
-                        {def.name}
-                      </Text>
-                    </Button>
-                </Box>,
-                  rule.enabled ? (
-                    [
-                      <Select
-                        key={`model:${def.id}`}
-                        options={MODEL_OPTS}
-                        value={rule.model}
-                        onSelect={v => setRole($, def.id, { model: v as ModelChoice })}
-                      />,
-                      <Select
-                        key={`effort:${def.id}`}
-                        options={EFFORT_OPTS}
-                        value={rule.effort}
-                        onSelect={v => setRole($, def.id, { effort: v as EffortChoice })}
-                      />,
-                    ]
-                  ) : (
-                    <Text {...dimP}>ไม่ใช้</Text>
-                  ),
+              const toggle = () => setRole($, def.id, { enabled: !rule.enabled })
+              return (
+                <Box key={`level:${def.id}`} flexDirection="column" gap={rich ? 1 : 0}>
+                  {field(
+                    `row:${def.id}`,
+                    <Box flexDirection="row">
+                      {canIcon ? (
+                        bareBtn(
+                          `en:${def.id}`,
+                          `${rule.enabled ? 'ปิด' : 'เปิด'}ระดับ${def.name}`,
+                          toggle,
+                          <Box flexDirection="row" alignItems="center" gap={1}>
+                            {svg(checkSvg(rule.enabled), '', 20, 20)}
+                            <Box flexDirection="column" flexShrink={1}>
+                              <Text bold={rule.enabled} dimColor={!rule.enabled}>
+                                {def.name}
+                              </Text>
+                              <Text {...dimP}>{def.hint}</Text>
+                            </Box>
+                          </Box>,
+                        )
+                      ) : (
+                        <Button key={`en:${def.id}`} plain onPress={toggle}>
+                          <Text color={rule.enabled ? 'success' : 'inactive'}>{rule.enabled ? '●' : '○'}</Text>
+                          <Text bold={rule.enabled} dimColor={!rule.enabled}>
+                            {' '}
+                            {def.name}
+                          </Text>
+                        </Button>
+                      )}
+                    </Box>,
+                    !rule.enabled ? null : canIcon ? (
+                      [
+                        choice(def.id, 'model', modelName(rule.model), modelLook(modelName(rule.model)).icon),
+                        choice(def.id, 'effort', `effort ${rule.effort === 'default' ? 'auto' : rule.effort}`, effortIcon(rule.effort)),
+                      ]
+                    ) : (
+                      [
+                        <Select
+                          key={`model:${def.id}`}
+                          options={MODEL_OPTS}
+                          value={rule.model}
+                          onSelect={v => setRole($, def.id, { model: v as ModelChoice })}
+                        />,
+                        <Select
+                          key={`effort:${def.id}`}
+                          options={EFFORT_OPTS}
+                          value={rule.effort}
+                          onSelect={v => setRole($, def.id, { effort: v as EffortChoice })}
+                        />,
+                      ]
+                    ),
+                    canIcon ? undefined : def.hint,
+                  )}
+                  {options(def.id, rule)}
+                </Box>
               )
             })}
           </Box>,
@@ -1421,9 +1326,9 @@ export const register: Register = on => {
               key="saver"
               options={SAVER_OPTS}
               value={String(cfg.saverAt)}
-              onSelect={v => setConfig($, c => ({ ...c, saverAt: Number(v) }))}
+              onSelect={v => setConfig($, { saverAt: Number(v) })}
             />,
-            'ทุก role ใช้ Haiku เมื่อ usage 5 ชม. ถึงระดับนี้',
+            'ทุกระดับใช้ Haiku เมื่อ usage 5 ชม. ถึงระดับนี้',
           ),
           field(
             'f:parallel',
@@ -1432,144 +1337,68 @@ export const register: Register = on => {
               key="maxParallel"
               options={PARALLEL_OPTS}
               value={String(cfg.maxParallel)}
-              onSelect={v => setConfig($, c => ({ ...c, maxParallel: Number(v) }))}
+              onSelect={v => setConfig($, { maxParallel: Number(v) })}
             />,
             'จำนวน sub-agent ที่รันพร้อมกันได้',
           ),
         ])}
 
+        {card('card:agentUse', [
+          heading(
+            'การใช้ตามระดับ',
+            `${counted.length} ครั้ง · ${fmtTok(counted.reduce((n, r) => n + totalTok(r), 0))} tokens`,
+            ICON_USAGE,
+            <Button key="clear" variant="secondary" dimColor onPress={() => clearRuns($)}>
+              ล้างประวัติ
+            </Button>,
+          ),
+          roleRows.length > 0 ? (
+            <Box flexDirection="column" gap={1}>
+              {roleRows.map(([k, g]) =>
+                meter(`role:${k}`, k, (g.tok / maxTok) * 100, fmtTok(g.tok), 'claude', `${g.n} ครั้ง · ${[...g.models].join(', ')}`, undefined, undefined, [
+                  DARK.accent,
+                  '#a78bfa',
+                ]),
+              )}
+            </Box>
+          ) : null,
+        ])}
+
         {card('card:band', [
           heading(
             'แถบเหนือช่องพิมพ์',
-            cfg.bandHidden ? 'ซ่อนอยู่' : 'แสดงอยู่',
+            'แสดงสถานะเหนือช่องพิมพ์',
             undefined,
-            <Button
-              key="bandToggle"
-              variant={variant(cfg.bandHidden === true)}
-              dimColor={!cfg.bandHidden}
-              onPress={() => setConfig($, c => ({ ...c, bandHidden: !c.bandHidden }))}
-            >
-              {lbl(cfg.bandHidden ? 'แสดงแถบ' : 'ซ่อนแถบ')}
-            </Button>,
+            switchBtn('bandToggle', cfg.bandHidden ? 'off' : 'on', cfg.bandHidden ? 'แสดงแถบ' : 'ซ่อนแถบ', () =>
+              setConfig($, { bandHidden: !cfg.bandHidden }),
+            ),
           ),
         ])}
 
-        <Box marginTop={1}>
+        <Box flexDirection="row" gap={1} marginTop={1}>
+          <Button key="refresh" variant="secondary" dimColor onPress={() => refreshUsage($)}>
+            รีเฟรช
+          </Button>
           <Button
             key="reset"
             variant="secondary"
             dimColor
             onPress={async () => {
-              const v = await setConfig($, c => ({ ...DEFAULT_CONFIG, enabled: c.enabled, bandHidden: c.bandHidden }))
+              const v = await setConfig($, { ...DEFAULT_CONFIG, enabled: cfg.enabled, bandHidden: cfg.bandHidden })
               for (const r of ROLES) await syncAgent($, r.id, v)
             }}
           >
-            {lbl('คืนค่าเริ่มต้น')}
+            คืนค่าเริ่มต้น
           </Button>
         </Box>
       </Box>
     )
 
-    return rich ? (
-      <Box flexDirection="column" width="100%">
-        {status}
-        {tabs}
-        {tab === 'roles' ? roles() : tab === 'agents' ? agentsTab() : modelsTab()}
-      </Box>
-    ) : (
-      <Box flexDirection="column" paddingX={1}>
-        {status}
-        {tabs}
-        {tab === 'roles' ? roles() : tab === 'agents' ? agentsTab() : modelsTab()}
+    return (
+      <Box flexDirection="column" {...(rich ? { width: '100%' as const } : { paddingX: 1 })}>
+        {tab === 'settings' ? settingsHead : status}
+        {tab === 'settings' ? settingsPage() : mainPage()}
       </Box>
     )
   })
-}
-
-// ---------- ธีมมืดของแผง (แบบที่ 3) ----------
-
-const DARK = {
-  bg: '#0e1726',
-  card: '#152238',
-  border: '#28395a',
-  track: '#26364f',
-  text: '#eef3fa',
-  muted: '#9fb0c8',
-  accent: '#6366f1',
-  green: '#4ade80',
-  blue: '#3b82f6',
-  orange: '#f97316',
-  claude: '#f0845a',
-  purple: '#a855f7',
-  amber: '#f59e0b',
-  red: '#ef4444',
-}
-
-// รางของแถบ/วงแหวน: เทาโปร่ง เห็นได้ทั้งธีมสว่างและมืด
-const TRACK = 'rgba(148,163,184,0.3)'
-
-const XMLNS = 'xmlns="http://www.w3.org/2000/svg"'
-
-function asterisk(cx: number, cy: number, r: number, color: string, w: number): string {
-  let d = ''
-  for (let i = 0; i < 12; i++) {
-    const a = (i * Math.PI) / 6
-    const len = i % 2 ? r * 0.78 : r
-    d += `M${cx + Math.cos(a) * r * 0.18} ${cy + Math.sin(a) * r * 0.18}L${(cx + Math.cos(a) * len).toFixed(2)} ${(cy + Math.sin(a) * len).toFixed(2)}`
-  }
-  return `<path d="${d}" stroke="${color}" stroke-width="${w}" stroke-linecap="round" fill="none"/>`
-}
-
-const LOGO_MARK = `<svg ${XMLNS} width="24" height="24" viewBox="0 0 36 40">${asterisk(18, 20, 16, DARK.claude, 3.4)}</svg>`
-
-const AVATAR_SVG = `<svg ${XMLNS} width="44" height="44" viewBox="0 0 44 44"><defs><linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a4d6e"/><stop offset="1" stop-color="#253550"/></linearGradient></defs><circle cx="22" cy="22" r="22" fill="url(#a)"/><circle cx="22" cy="17" r="7" fill="#e6edf7"/><path d="M9 36c2-7 7-10 13-10s11 3 13 10z" fill="#e6edf7"/></svg>`
-
-const ICON_USAGE = `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><rect x="2" y="8" width="3.5" height="8" rx="1" fill="#818cf8"/><rect x="7.25" y="3" width="3.5" height="13" rx="1" fill="#60a5fa"/><rect x="12.5" y="6" width="3.5" height="10" rx="1" fill="#818cf8"/></svg>`
-
-const ICON_CUBE = `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="#a5b4fc" stroke-width="1.6" stroke-linejoin="round"><path d="M9 1.8l6.4 3.6v7.2L9 16.2 2.6 12.6V5.4z"/><path d="M2.6 5.4L9 9l6.4-3.6M9 9v7.2"/></svg>`
-
-const MODEL_LOOKS: { match: RegExp; icon: string; grad: [string, string] }[] = [
-  {
-    match: /opus/i,
-    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18">${asterisk(9, 9, 8, DARK.orange, 1.8)}</svg>`,
-    grad: ['#f97316', '#fb923c'],
-  },
-  {
-    match: /haiku/i,
-    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><path d="M9 1C9.8 6 12 8.2 17 9 12 9.8 9.8 12 9 17 8.2 12 6 9.8 1 9 6 8.2 8.2 6 9 1z" fill="${DARK.purple}"/></svg>`,
-    grad: ['#f97316', '#fb923c'],
-  },
-  {
-    match: /sonnet/i,
-    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><path d="M9 1.5L16.5 9 9 16.5 1.5 9z" fill="${DARK.blue}"/></svg>`,
-    grad: ['#3b82f6', '#60a5fa'],
-  },
-]
-
-function modelLook(name: string): { icon: string; grad: [string, string] } {
-  return (
-    MODEL_LOOKS.find(m => m.match.test(name)) ?? {
-      icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6" fill="${DARK.muted}"/></svg>`,
-      grad: ['#64748b', '#94a3b8'],
-    }
-  )
-}
-
-const BAR_H = 22
-const BAR_Y = 7
-
-function barSvg(pct: number, w: number, [c1, c2]: [string, string]): string {
-  const p = Math.max(0, Math.min(100, pct))
-  const fill = p > 0 ? Math.max(8, (p / 100) * w) : 0
-  return `<svg ${XMLNS} width="${w}" height="${BAR_H}" viewBox="0 0 ${w} ${BAR_H}" preserveAspectRatio="none"><defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs><rect y="${BAR_Y}" width="${w}" height="8" rx="4" fill="${TRACK}"/>${fill ? `<rect y="${BAR_Y}" width="${fill.toFixed(1)}" height="8" rx="4" fill="url(#g)"/>` : ''}</svg>`
-}
-
-function ringSvg(pct: number, value: string, size: number, [c1, c2]: [string, string]): string {
-  const p = Math.max(0, Math.min(100, pct))
-  const sw = Math.max(6, size * 0.085)
-  const r = (size - sw) / 2 - 1
-  const c = size / 2
-  const len = 2 * Math.PI * r
-  const font = Math.round(size * 0.22)
-  return `<svg ${XMLNS} width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs><circle cx="${c}" cy="${c}" r="${r.toFixed(1)}" fill="none" stroke="${TRACK}" stroke-width="${sw.toFixed(1)}"/>${p > 0 ? `<circle cx="${c}" cy="${c}" r="${r.toFixed(1)}" fill="none" stroke="url(#g)" stroke-width="${sw.toFixed(1)}" stroke-linecap="round" stroke-dasharray="${((p / 100) * len).toFixed(1)} ${len.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/>` : ''}<text x="${c}" y="${c}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system,Segoe UI,sans-serif" font-size="${font}" font-weight="700" fill="${DARK.text}">${value}</text></svg>`
 }

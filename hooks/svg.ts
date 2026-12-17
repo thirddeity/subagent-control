@@ -1,0 +1,165 @@
+import type { EffortChoice, RemoteState, Run } from '../types'
+
+// รูปทั้งหมดที่แผงและแถบวาด
+
+export const DARK = {
+  muted: '#9fb0c8',
+  accent: '#6366f1',
+  green: '#4ade80',
+  blue: '#3b82f6',
+  orange: '#f97316',
+  claude: '#f0845a',
+  purple: '#a855f7',
+  amber: '#f59e0b',
+}
+
+// รางของแถบ/วงแหวน: เทาโปร่ง เห็นได้ทั้งธีมสว่างและมืด
+const TRACK = 'rgba(148,163,184,0.3)'
+
+const XMLNS = 'xmlns="http://www.w3.org/2000/svg"'
+
+function asterisk(cx: number, cy: number, r: number, color: string, w: number): string {
+  let d = ''
+  for (let i = 0; i < 12; i++) {
+    const a = (i * Math.PI) / 6
+    const len = i % 2 ? r * 0.78 : r
+    d += `M${cx + Math.cos(a) * r * 0.18} ${cy + Math.sin(a) * r * 0.18}L${(cx + Math.cos(a) * len).toFixed(2)} ${(cy + Math.sin(a) * len).toFixed(2)}`
+  }
+  return `<path d="${d}" stroke="${color}" stroke-width="${w}" stroke-linecap="round" fill="none"/>`
+}
+
+// icon ที่วาดเป็นรูปรับสีจากธีมไม่ได้ จึงใช้เทากลางที่เห็นได้ทั้งพื้นสว่างและมืด
+const GRAY = '#878787'
+const strokeIcon = (d: string) =>
+  `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="${GRAY}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`
+export const ICON_BACK = strokeIcon('<path d="M15 9H3M8 4L3 9l5 5"/>')
+export const ICON_GEAR = strokeIcon(
+  `<circle cx="9" cy="9" r="2.2"/><circle cx="9" cy="9" r="5.2"/><path d="${Array.from({ length: 8 }, (_, i) => {
+    const [x, y] = [Math.cos((i * Math.PI) / 4), Math.sin((i * Math.PI) / 4)]
+    return `M${(9 + x * 5.2).toFixed(2)} ${(9 + y * 5.2).toFixed(2)}L${(9 + x * 7.4).toFixed(2)} ${(9 + y * 7.4).toFixed(2)}`
+  }).join('')}" stroke-width="2.4"/>`,
+)
+
+export const ICON_USAGE = `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><rect x="2" y="8" width="3.5" height="8" rx="1" fill="#818cf8"/><rect x="7.25" y="3" width="3.5" height="13" rx="1" fill="#60a5fa"/><rect x="12.5" y="6" width="3.5" height="10" rx="1" fill="#818cf8"/></svg>`
+
+export const ICON_CUBE = `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="#a5b4fc" stroke-width="1.6" stroke-linejoin="round"><path d="M9 1.8l6.4 3.6v7.2L9 16.2 2.6 12.6V5.4z"/><path d="M2.6 5.4L9 9l6.4-3.6M9 9v7.2"/></svg>`
+
+const MODEL_LOOKS: { match: RegExp; icon: string; grad: [string, string] }[] = [
+  {
+    match: /opus/i,
+    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18">${asterisk(9, 9, 8, DARK.orange, 1.8)}</svg>`,
+    grad: ['#f97316', '#fb923c'],
+  },
+  {
+    match: /haiku/i,
+    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><path d="M9 1C9.8 6 12 8.2 17 9 12 9.8 9.8 12 9 17 8.2 12 6 9.8 1 9 6 8.2 8.2 6 9 1z" fill="${DARK.purple}"/></svg>`,
+    grad: ['#a855f7', '#c084fc'],
+  },
+  {
+    match: /sonnet/i,
+    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><path d="M9 1.5L16.5 9 9 16.5 1.5 9z" fill="${DARK.blue}"/></svg>`,
+    grad: ['#3b82f6', '#60a5fa'],
+  },
+  {
+    match: /fable/i,
+    icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><path d="M8.3 4.8C6.5 3.5 4.2 3.1 1.5 3.3v10.8c2.7-.2 5 .2 6.8 1.5zM9.7 4.8c1.8-1.3 4.1-1.7 6.8-1.5v10.8c-2.7-.2-5 .2-6.8 1.5z" fill="#14b8a6"/></svg>`,
+    grad: ['#14b8a6', '#5eead4'],
+  },
+  {
+    match: /main/,
+    icon: strokeIcon('<path d="M3 3v5a3 3 0 0 0 3 3h8M10.5 7.5L14 11l-3.5 3.5"/>'),
+    grad: ['#64748b', '#94a3b8'],
+  },
+]
+
+/** แท่งสัญญาณ 1–5 ขีดตามความลึก; auto = ตัว A ในวงกลม */
+export function effortIcon(effort: EffortChoice): string {
+  const n = ['low', 'medium', 'high', 'xhigh', 'max'].indexOf(effort) + 1
+  if (n === 0) return strokeIcon('<circle cx="9" cy="9" r="7.2"/><path d="M6.3 12.5L9 5.5l2.7 7M7.2 10.3h3.6"/>')
+  const bars = [0, 1, 2, 3, 4].map(
+    i => `<rect x="${(1 + i * 3.4).toFixed(1)}" y="${(13 - i * 2.7).toFixed(1)}" width="2.4" height="${(3 + i * 2.7).toFixed(1)}" rx=".8" fill="${i < n ? DARK.accent : TRACK}"/>`,
+  )
+  return `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18">${bars.join('')}</svg>`
+}
+
+export function modelLook(name: string): { icon: string; grad: [string, string] } {
+  return (
+    MODEL_LOOKS.find(m => m.match.test(name)) ?? {
+      icon: `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6" fill="${DARK.muted}"/></svg>`,
+      grad: ['#64748b', '#94a3b8'],
+    }
+  )
+}
+
+export const BAR_H = 22
+const BAR_Y = 7
+
+export function barSvg(pct: number, w: number, [c1, c2]: [string, string]): string {
+  const p = Math.max(0, Math.min(100, pct))
+  const fill = p > 0 ? Math.max(8, (p / 100) * w) : 0
+  return `<svg ${XMLNS} width="${w}" height="${BAR_H}" viewBox="0 0 ${w} ${BAR_H}" preserveAspectRatio="none"><defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="${c1}"/><stop offset="1" stop-color="${c2}"/></linearGradient></defs><rect y="${BAR_Y}" width="${w}" height="8" rx="4" fill="${TRACK}"/>${fill ? `<rect y="${BAR_Y}" width="${fill.toFixed(1)}" height="8" rx="4" fill="url(#g)"/>` : ''}</svg>`
+}
+
+/** สวิตช์: เทา = ปิด, ส้ม = กำลังเปิด, เขียว = เปิด */
+export function switchSvg(status: RemoteState['status']): string {
+  const on = status === 'on' || status === 'starting'
+  const fill = status === 'on' ? '#22c55e' : status === 'starting' ? DARK.amber : 'rgba(148,163,184,0.5)'
+  return `<svg ${XMLNS} width="40" height="24" viewBox="0 0 40 24"><rect width="40" height="24" rx="12" fill="${fill}"/><circle cx="${on ? 28 : 12}" cy="12" r="9" fill="#ffffff"/></svg>`
+}
+
+export function checkSvg(on: boolean): string {
+  const body = on
+    ? '<rect width="20" height="20" rx="5" fill="#22c55e"/><path d="M5.5 10.3l3 3 6-6.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+    : `<rect x="1" y="1" width="18" height="18" rx="4.5" fill="none" stroke="${GRAY}" stroke-width="1.5"/>`
+  return `<svg ${XMLNS} width="20" height="20" viewBox="0 0 20 20">${body}</svg>`
+}
+
+/** พื้นอ่อนของตัวเลือกที่ใช้อยู่ */
+export const PICKED = 'rgba(99,102,241,0.22)'
+
+// คาบหาร 1 วินาทีลงตัว: แผงวาดใหม่ทุกวินาทีแล้วท่าเต้นไม่กระตุก
+const DANCE_CSS = `<style>.dance .bd{animation:sway .5s steps(2) infinite;transform-box:fill-box;transform-origin:50% 100%}.dance .al{animation:arm .5s steps(1) infinite}.dance .ar{animation:arm .5s steps(1) infinite -.25s}.dance .l1{animation:leg .5s steps(1) infinite}.dance .l2{animation:leg .5s steps(1) infinite -.25s}@keyframes sway{0%,100%{transform:translate(-1px,0)}50%{transform:translate(1px,-1px)}}@keyframes arm{50%{transform:translateY(-5px)}}@keyframes leg{50%{transform:translateY(-1px)}}@media (prefers-reduced-motion:reduce){.dance g{animation:none!important}}</style>`
+
+/** Claude ตัวเล็ก: เต้น = กำลังทำ, ยกแขนยิ้ม = เสร็จ, เทากากบาท = ไม่สำเร็จ, เทานิ่ง = ไม่ทราบผล */
+export function claudeSvg(status: Run['status']): string {
+  const done = status === 'done'
+  const live = status === 'running'
+  const bad = !done && !live && status !== 'unknown'
+  const body = done || live ? '#D97757' : '#9a9a96'
+  const rects = (fill: string, list: number[][]) =>
+    list.map(([x, y, w, h]) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}"/>`).join('')
+  const eyes = done
+    ? [[9, 10, 1, 1], [10, 9, 2, 1], [12, 10, 1, 1], [17, 10, 1, 1], [18, 9, 2, 1], [20, 10, 1, 1]]
+    : bad
+      ? [9, 18].flatMap(x => [[x, 9, 1, 1], [x + 2, 9, 1, 1], [x + 1, 10, 1, 1], [x, 11, 1, 1], [x + 2, 11, 1, 1]])
+      : [[10, 9, 2, 3], [18, 9, 2, 3]]
+  const armY = done ? 7 : 12
+  const badge = done
+    ? '<circle cx="25" cy="23" r="5.5" fill="#22a05a"/><path d="M22.3 23.1l1.9 1.9 3.4-3.8" fill="none" stroke="#fff" stroke-width="1.5"/>'
+    : bad
+      ? '<circle cx="25" cy="23" r="5.5" fill="#d0453f"/><path d="M23 21l4 4M27 21l-4 4" stroke="#fff" stroke-width="1.5"/>'
+      : ''
+  return `<svg ${XMLNS} width="40" height="38" viewBox="0 0 31 29">${live ? DANCE_CSS : ''}<g class="${live ? 'dance' : ''}"><g class="l1">${rects(body, [[8, 19, 2, 5], [16, 19, 2, 5]])}</g><g class="l2">${rects(body, [[12, 19, 2, 5], [20, 19, 2, 5]])}</g><g class="bd">${rects(body, [[7, 6, 16, 14]])}${rects('#1F1E1D', eyes)}<g class="al">${rects(body, [[3, armY, 4, 4]])}</g><g class="ar">${rects(body, [[23, armY, 4, 4]])}</g></g></g>${badge}</svg>`
+}
+
+export const RING = { week: '#e5344b', five: '#38bdf8', context: '#4ade80' } as const
+export const RINGS_PX = 240
+
+/** วงแหวนซ้อนจากนอกเข้าใน; เลข % อยู่บนปลายวงและเลื่อนตามค่า (ไม่มีค่า = เหลือแค่ราง) */
+export function ringsSvg(rings: { pct?: number; color: string; ink: string }[]): string {
+  const c = RINGS_PX / 2
+  const sw = 28
+  const body = rings.map(({ pct, color, ink }, i) => {
+    const r = 103 - i * 32
+    const track = `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${color}" stroke-opacity="0.2" stroke-width="${sw}"/>`
+    if (pct === undefined) return track
+    const p = Math.max(0, Math.min(100, pct))
+    const len = 2 * Math.PI * r
+    const a = (p / 100) * 2 * Math.PI - Math.PI / 2
+    const x = (c + r * Math.cos(a)).toFixed(1)
+    const y = (c + r * Math.sin(a)).toFixed(1)
+    const arc = p > 0 ? `<circle cx="${c}" cy="${c}" r="${r}" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-dasharray="${((p / 100) * len).toFixed(1)} ${len.toFixed(1)}" transform="rotate(-90 ${c} ${c})"/>` : ''
+    return `${track}${arc}<circle cx="${x}" cy="${y}" r="${sw / 2}" fill="${color}"/><text x="${x}" y="${y}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system,Segoe UI,sans-serif" font-size="${pct >= 99.5 ? 10 : 11}" font-weight="700" fill="${ink}">${Math.round(pct)}%</text>`
+  })
+  return `<svg ${XMLNS} width="${RINGS_PX}" height="${RINGS_PX}" viewBox="0 0 ${RINGS_PX} ${RINGS_PX}">${body.join('')}</svg>`
+}

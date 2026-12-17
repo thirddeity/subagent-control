@@ -43,7 +43,8 @@ read -r yn
 case "$yn" in y|Y) ;; *) echo "ยกเลิก (ไฟล์ยังอยู่เหมือนเดิม)"; exit 1 ;; esac
 
 git add -A
-git commit -q -m "$msg, bump to $cur"
+# push รอบก่อนล้มเหลว = commit ไว้แล้ว เหลือแค่ push
+git diff --cached --quiet || git commit -q -m "$msg, bump to $cur"
 git push -q origin main
 echo "ปล่อย $cur แล้ว"
 
