@@ -35,6 +35,8 @@ export type Tokens = { input: number; output: number; cacheRead: number; cacheWr
 
 export type Run = Tokens & {
   agentId: string
+  /** session ที่สั่งงานนี้ (ประวัติเก่าไม่มี) */
+  sessionId?: string
   /** ประวัติเก่าอาจเป็น role เดิม เช่น advisor */
   role: string
   type: string

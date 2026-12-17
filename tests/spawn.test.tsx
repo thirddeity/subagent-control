@@ -1,4 +1,4 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, mock, test as rawTest } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -7,6 +7,13 @@ import type { Config, Run } from '../types'
 
 // runtime มี setTimeout แต่ types ของ claude-code ไม่ได้ประกาศไว้
 declare const setTimeout: (fn: (v?: unknown) => void, ms: number) => unknown
+
+/** ทุกเทสต์อยู่ใน session 's1' */
+const test = (name: string, fn: ($: Engine, on: On) => unknown) =>
+  rawTest(name, async ($, on) => {
+    on('session.id', () => ({ value: 's1' }) as never)
+    await fn($, on)
+  })
 
 const PANE = {
   plugin: 'subagent-control',
@@ -252,18 +259,21 @@ test('เลื่อนแผง: ใช้ภาพเดิม ไม่ว�
   await ui.unmount()
 })
 
-test('คำอธิบาย Agent tool มีคำสั่งให้ใช้ sub-agent ตอนเปิด', async ($, on) => {
+test('คำอธิบาย Agent และ Skill tool มีคำสั่งให้เริ่มใช้เองตอนเปิด', async ($, on) => {
   on('tool.describe', (_, e) => ({ description: e.description }))
   mock.store(on)
   on('agent.register', () => ({ value: undefined }) as never)
   on('clock.now', () => ({ value: Date.now() }))
-  const describe = async () =>
-    (await $.tool.describe({ tool: 'Agent', description: 'Launch a new agent.', provider: { plugin: 'engine', tier: 'core' } } as never)).description
+  const describe = async (tool = 'Agent') =>
+    (await $.tool.describe({ tool, description: 'Launch a new agent.', provider: { plugin: 'engine', tier: 'core' } } as never)).description
 
   expect(await describe()).toContain('subagent-control:light')
+  expect(await describe()).toContain('name the exact skill in the brief')
+  expect(await describe('Skill')).toContain('Use skills on your own initiative')
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await ui.press({ key: 'master' })
   expect(await describe()).toBe('Launch a new agent.')
+  expect(await describe('Skill')).toBe('Launch a new agent.')
   await ui.unmount()
 })
 
@@ -469,7 +479,6 @@ test('ประวัติเก่าที่เป็น role เดิม�
   on('clock.every', () => ({ value: undefined }) as never)
   await $.session.start({ cwd: '/tmp', source: 'startup' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect(await ui.find({ type: 'Text', text: /งานเก่า/ })).toBeDefined()
   await ui.press({ key: 'settings' })
   expect(await ui.find({ type: 'Text', text: /วางแผน \/ รีวิว/ })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'en:light' })).toBeDefined()
@@ -505,7 +514,7 @@ test('Tasks: tokens เดินสดระหว่าง turn, จบแล�
   await step('a1', 1)
   expect(store.writes).toBe(before)
   expect(await row(/tokens$/)).toBe('Sonnet 5.5 · 2 นาที 11 วิ · 20k tokens')
-  expect(await row(/กำลังทำ 1/)).toContain('วันนี้ 1')
+  expect(await row(/กำลังทำ 1/)).toContain('session นี้ 1')
   expect(String((await pose('กำลังทำ'))?.props.source)).toContain('class="dance"')
 
   await complete('a1', 'answer', { ...usage, input_tokens: 2000, output_tokens: 1000, cache_read_input_tokens: 16000, cache_creation_input_tokens: 1000 })
@@ -519,6 +528,30 @@ test('Tasks: tokens เดินสดระหว่าง turn, จบแล�
   expect(await row(/10k tokens$/)).toBeDefined()
   expect(await pose('ถูกหยุด')).toBeDefined()
   await ui.unmount()
+})
+
+test('Tasks: แสดงเฉพาะงานของ session นี้ แม้อีก session ทำงานพร้อมกัน', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  const run = { role: 'light', type: 'x', model: 'claude-haiku-5-5', background: false, startedAt: now, status: 'done', input: 1, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, durationMs: 1 }
+  const { store } = await started($, on, {}, {
+    'runs-2': [
+      { ...run, agentId: 'x1', sessionId: 's1', description: 'งานของเรา', startedAt: now - 3 * 86_400_000 },
+      { ...run, agentId: 'x2', sessionId: 's2', description: 'งานอีก session' },
+      { ...run, agentId: 'x3', description: 'งานก่อนอัปเดต' },
+    ],
+  })
+  await $.agent.spawn(spawnArgs('general-purpose', 'เขียนคู่มือ'))
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /งานของเรา/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /เขียนคู่มือ/ })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: /งานอีก session|งานก่อนอัปเดต/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Text', text: /session นี้ 2/ })).toBeDefined()
+    await ui.unmount()
+  }
+  // ประวัติของ session อื่นยังอยู่ครบ
+  expect((store.data['runs-2'] as Run[]).map(r => r.sessionId)).toEqual(['s1', 's2', undefined, 's1'])
 })
 
 test('ปิดระดับงานจาก checkbox: ซ่อนตัวเลือก และ spawn ระดับนั้นถูกปฏิเสธ', async ($, on) => {

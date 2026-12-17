@@ -42,7 +42,7 @@ import {
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.1.21'
+const VERSION = '0.1.22'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -65,6 +65,7 @@ type RoleDef = {
 const WORKER_PROMPT = [
   'You own one well-scoped task. It can be any kind of work: code, documents, research, design, planning, review, data or running commands; do it to the standard of that craft.',
   'Do exactly what the brief asks and do not widen its scope. If the brief asks only for an answer (a review, search, research or plan), do not edit files.',
+  'If the brief names a skill, or a skill available to you clearly fits the task, load it with the Skill tool before you start and follow it within the limits of the brief.',
   'For facts outside the project, read primary sources instead of relying on memory, cite them, and say what you could not verify. Never invent a fact, API name or URL.',
   'If a decision the brief does not settle would change the result, report it as an open question instead of guessing.',
   'Check your work before reporting, then report briefly: the result, files changed if any, how you checked it, and open questions.',
@@ -458,6 +459,9 @@ function delegationPolicy(cfg: Config): string {
   return [
     '# Sub-agents (turned on by the user)',
     'The user switched on the Sub-agents panel: they want work delegated to sub-agents rather than done entirely in this thread. This takes precedence over any general advice to avoid spawning agents or to do small searches yourself.',
+    'Do this on your own initiative: the user does not have to mention sub-agents, a tier or a skill. At the start of every request, and again when the work changes phase, decide which skills fit and which steps to delegate, then do it without asking first.',
+    'For a delegated step that a skill fits, name the exact skill in the brief so the sub-agent loads it.',
+    'This initiative covers how the work is done, not what is done: keep to what the user asked, and still get their yes for anything that publishes, sends, deletes, spends money or is otherwise hard to undo, even when a skill includes that step. Answer plain questions and conversation directly.',
     'Use the Agent tool with these sub-agent types (each already runs on the model and effort the user picked for it):',
     ...lines,
     'Tiers are by difficulty, not by kind of work: each takes code, documents, research, design, planning, review or commands.',
@@ -477,6 +481,13 @@ function delegationPolicy(cfg: Config): string {
     '- When the user asks whether sub-agents are being used, answer from the Agent calls you actually made.',
   ].join('\n')
 }
+
+/** ต่อท้ายคำอธิบายของ Skill tool: ใช้ skill เองโดยผู้ใช้ไม่ต้องเอ่ยชื่อ */
+const SKILL_POLICY = [
+  '# Use skills on your own initiative (turned on by the user)',
+  'The user wants matching skills used without having to name them. Before the first edit or command of a request, and again when the work changes phase (investigate, build, write, review), check the skill list. If a skill clearly fits the work, calling this tool is the first step of that work, even when you could do it without the skill.',
+  'Pick the most specific one, skip this when nothing fits or for a plain question, and do not load the same skill again while its instructions are still in this conversation. Never start a skill that says only the user may start it. A skill does not widen the request: still get the user\'s yes for anything that publishes, sends, deletes, spends money or is otherwise hard to undo.',
+].join('\n')
 
 async function refreshUsage($: EngineInterface) {
   const u = await $.session.usage()
@@ -753,6 +764,11 @@ export const register: Register = on => {
     return text ? { ...res, description: `${res.description}\n\n${text}` } : res
   })
 
+  on('tool.describe', { tool: 'Skill' }, async ($, e, next) => {
+    const res = await next(e)
+    return (await read($, configAtom)).enabled ? { ...res, description: `${res.description}\n\n${SKILL_POLICY}` } : res
+  })
+
   // ซ่อน role ที่ปิดอยู่ (หรือทั้งหมดเมื่อปิดสวิตช์หลัก) จากรายการที่ Claude เห็น
   on('agent.offer', async ($, e, next) => {
     if (!e.agent.startsWith(AGENT_PREFIX)) return next(e)
@@ -772,6 +788,7 @@ export const register: Register = on => {
     const rule = role ? cfg.roles[role] : undefined
     const base: Run = {
       agentId: '',
+      sessionId: await $.session.id(),
       role: role ?? 'other',
       type: e.subagentType,
       description: e.description,
@@ -873,10 +890,12 @@ export const register: Register = on => {
       if (u) await recordMainUsage($, now, u)
       return result
     }
+    const sessionId = await $.session.id()
     const status: Run['status'] = e.reason === 'answer' ? 'done' : e.reason === 'aborted' ? 'aborted' : 'failed'
     await putRun($, id, found => {
       const r: Run = found ?? {
         agentId: id,
+        sessionId,
         role: 'other',
         type: '?',
         description: '',
@@ -987,10 +1006,11 @@ export const register: Register = on => {
     const sessionDays = await read($, sessionModelsAtom)
     const mainDays = range === 'session' ? sessionDays : storedDays
     const tick = await read($, tickAtom)
+    const sessionId = await $.session.id()
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
-    const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, remote, range, notice, deduped, storedDays, sessionDays, tick])
+    const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, remote, range, notice, deduped, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
     const now = await $.clock.now()
     const barW = Math.max(8, Math.min(20, cols - 26))
@@ -1152,16 +1172,16 @@ export const register: Register = on => {
       }
       const roleRows = [...byRole.entries()].sort((a, b) => b[1].tok - a[1].tok)
       const maxTok = Math.max(1, ...roleRows.map(([, g]) => g.tok))
-      // หน้าหลักแสดงของวันนี้เสมอ ไม่ตามช่วงเวลาที่เลือกในหน้าตั้งค่า
-      const todays = runs.filter(r => r.status !== 'denied' && (r.startedAt >= startOfToday || isLive(r, now)))
-      const recent = [...todays].reverse().slice(0, 15)
+      // หน้าหลักแสดงของ session นี้เสมอ ไม่ตามช่วงเวลาที่เลือกในหน้าตั้งค่า; ตัวที่ยังทำอยู่แสดงต่อแม้ /clear แล้ว
+      const tasks = runs.filter(r => r.status !== 'denied' && (r.sessionId === sessionId || isLive(r, now)))
+      const recent = [...tasks].reverse().slice(0, 15)
 
       // token แยกตามโมเดล: thread หลัก (เก็บรายวัน) + sub-agents (จาก runs)
       const modelRows = tokensByModel(mainDays.filter(d => range === 'session' || d.at + DAY_MS > from), counted)
       const maxModelTok = Math.max(1, ...modelRows.map(([, g]) => g.main + g.sub))
-      return { counted, roleRows, maxTok, todayCount: todays.length, recent, modelRows, maxModelTok }
+      return { counted, roleRows, maxTok, taskCount: tasks.length, recent, modelRows, maxModelTok }
     })()
-    const { counted, roleRows, maxTok, todayCount, recent, modelRows, maxModelTok } = data
+    const { counted, roleRows, maxTok, taskCount, recent, modelRows, maxModelTok } = data
 
     const limits = freshLimits(usage.limits, now)
 
@@ -1231,10 +1251,10 @@ export const register: Register = on => {
         {card('card:history', [
           heading('Tasks', undefined, undefined, (
             <Text {...dimP}>
-              {live.length > 0 ? `กำลังทำ ${live.length} · ` : ''}วันนี้ {todayCount}
+              {live.length > 0 ? `กำลังทำ ${live.length} · ` : ''}session นี้ {taskCount}
             </Text>
           )),
-          recent.length === 0 ? <Text {...dimP}>วันนี้ยังไม่มีงาน</Text> : null,
+          recent.length === 0 ? <Text {...dimP}>session นี้ยังไม่มีงาน</Text> : null,
           ...recent.map(r => {
             const isOn = isLive(r, now)
             const st = r.status === 'running' && !isOn ? 'unknown' : r.status
