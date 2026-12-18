@@ -166,8 +166,7 @@ test('Remote control: เปิดแล้วได้ลิงก์, ปิ�
     return { value: { code: 0, signal: null } } as never
   })
   on('clock.now', () => ({ value: Date.now() }))
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  await ui.press({ key: 'settings' })
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
 
   await ui.press({ key: 'remote' })
   expect([...argv]).toEqual(['claude', 'remote-control'])
@@ -203,10 +202,10 @@ test('Remote control: session ที่แอปเปิดไว้แล้�
     return { value: { code: 0, signal: null } } as never
   })
   on('clock.now', () => ({ value: Date.now() }))
-  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await started($, on, {})
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
   const name = async () => nameOf(await ui.find({ type: 'Button', key: 'remote' }))
 
-  await ui.press({ key: 'settings' })
   expect(await name()).toBe('ปิด Remote control')
 
   refuse = true
@@ -225,6 +224,20 @@ test('Remote control: session ที่แอปเปิดไว้แล้�
   expect(await name()).toBe('ปิด Remote control')
   expect(spawned).toBe(0)
   await ui.unmount()
+})
+
+test('Remote control: อยู่บนแถบเป็นปุ่ม icon (ปิด = มีขีดทับ) และไม่อยู่ในหน้าตั้งค่าแล้ว', async ($, on) => {
+  on('clock.now', () => ({ value: Date.now() }))
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
+  const icon = await band.find({ type: 'Svg', alt: 'เปิด Remote control' } as never)
+  expect(String(icon?.props.source)).toContain('M4 4l16 16')
+  await band.unmount()
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'settings' })
+  expect(await pane.find({ type: 'Button', key: 'remote' })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: /Remote control/ })).toBeUndefined()
+  await pane.unmount()
 })
 
 test('เลื่อนแผง: ใช้ภาพเดิม ไม่วาดใหม่จนกว่าข้อมูลหรือความกว้างเปลี่ยน และปุ่มยังกดได้', async ($, on) => {
@@ -410,8 +423,8 @@ test('แถบเหนือช่องพิมพ์: ไม่มีสว
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
   const status = () => band.find({ type: 'Text', text: /ใช้งานอยู่/ })
   expect(await status()).toBeDefined()
-  // เหลือปุ่มเดียว คือเปิดแผงตอนแผงปิดอยู่
-  expect((await band.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['band:pane'])
+  // ปุ่ม Remote control กับปุ่มเปิดแผงตอนแผงปิดอยู่
+  expect((await band.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['remote', 'band:pane'])
 
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await pane.press({ key: 'settings' })

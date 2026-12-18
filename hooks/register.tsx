@@ -44,12 +44,13 @@ import {
   STAGES,
   swatchSvg,
   switchSvg,
+  remoteSvg,
 } from './svg'
 import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.1.24'
+const VERSION = '0.2.0'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -735,6 +736,7 @@ export const register: Register = on => {
     sessionStartedAt = await $.clock.now()
     // โหลดใหม่ = engine ปิด child ตัวเก่าไปแล้ว
     await update($, remoteAtom, () => ({ status: 'off' }))
+    await syncRemote($)
 
     const storedRuns = await $.store.get('runs-2')
     if (Array.isArray(storedRuns)) {
@@ -759,7 +761,8 @@ export const register: Register = on => {
     })
     $.clock.every(5000, () => {
       void (async () => {
-        if ((await read($, paneOpenAtom)) && (await read($, tabAtom)) === 'settings') await syncRemote($)
+        // ปุ่ม Remote control อยู่บนแถบ: ตามแอปไว้ตลอดที่แถบแสดง
+        if (!(await read($, configAtom)).hideBand) await syncRemote($)
       })()
     })
     let notice = ''
@@ -1030,8 +1033,21 @@ export const register: Register = on => {
     const cfg = await read($, configAtom)
     if (cfg.hideBand) return next(e)
     const els = $.ui.resolve(e)
-    const { Box, Text, Button } = els
-    const { Svg, svg } = widgets(els, e.surface)
+    const { Box, Text, Button, Link } = els
+    const { Svg, svg, canIcon, bareBtn } = widgets(els, e.surface)
+    const remote = await read($, remoteAtom)
+    const remoteOn = remote.status === 'on' || remote.status === 'starting'
+    const remoteLabel = remoteOn ? 'ปิด Remote control' : 'เปิด Remote control'
+    const toggleRemote = () => (remoteOn ? stopRemote($) : startRemote($))
+    const remoteBtn = canIcon ? (
+      bareBtn('remote', remoteLabel, toggleRemote, svg(remoteSvg(remote.status), remoteLabel, 22, 22))
+    ) : (
+      <Button key="remote" variant="secondary" onPress={toggleRemote}>
+        {remoteLabel}
+      </Button>
+    )
+    const remoteNote =
+      remote.status === 'error' ? `Remote control เปิดไม่ได้: ${remote.detail}` : remote.isApp && remote.detail ? `Remote control ปิดไม่ได้: ${remote.detail}` : ''
     const usage = await read($, usageAtom)
     const paneOpen = await read($, paneOpenAtom)
     const five = freshLimits(usage.limits, await $.clock.now()).find(l => l.kind === 'five_hour')
@@ -1075,13 +1091,18 @@ export const register: Register = on => {
             <Text dimColor> · {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>
             {five ? <Text dimColor> · usage 5 ชม. {Math.round(five.percent)}%</Text> : null}
           </Text>
-          {/* แผงเปิดอยู่ = ไม่ต้องมีปุ่ม (ปิดได้จากปุ่มปิดของแผงเอง); ปิดอยู่ถึงแสดงปุ่มเปิด */}
-          {!paneOpen && (
-            <Button key="band:pane" variant="primary" onPress={() => openPane($)}>
-              แสดงแผง
-            </Button>
-          )}
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            {remote.url ? <Link href={remote.url} label="ลิงก์ Remote" /> : null}
+            {remoteBtn}
+            {/* แผงเปิดอยู่ = ไม่ต้องมีปุ่ม (ปิดได้จากปุ่มปิดของแผงเอง); ปิดอยู่ถึงแสดงปุ่มเปิด */}
+            {!paneOpen && (
+              <Button key="band:pane" variant="primary" onPress={() => openPane($)}>
+                แสดงแผง
+              </Button>
+            )}
+          </Box>
         </Box>
+        {remoteNote ? <Text color="error">{remoteNote}</Text> : null}
         {modelBar}
       </Box>
     )
@@ -1097,7 +1118,6 @@ export const register: Register = on => {
     const runs = await read($, runsAtom)
     const usage = await read($, usageAtom)
     const picker = await read($, pickerAtom)
-    const remote = await read($, remoteAtom)
     const range = await read($, rangeAtom)
     const notice = await read($, noticeAtom)
     const deduped = await read($, dedupedAtom)
@@ -1109,7 +1129,7 @@ export const register: Register = on => {
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
-    const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, remote, range, notice, deduped, storedDays, sessionDays, tick, sessionId])
+    const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, range, notice, deduped, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
     const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn } = widgets(els, e.surface, ++paneDraws)
     // ธีมมืดแบบการ์ด (แบบที่ 3) วาดบนพื้นที่มี Svg; terminal คงหน้าตาเดิม
@@ -1238,10 +1258,7 @@ export const register: Register = on => {
             {switchBtn('master', cfg.enabled ? 'on' : 'off', cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () =>
               setConfig($, { enabled: !cfg.enabled }),
             )}
-            {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, async () => {
-              await update($, tabAtom, (): Tab => 'settings')
-              await syncRemote($)
-            })}
+            {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, () => update($, tabAtom, (): Tab => 'settings'))}
           </Box>
         </Box>
         {deduped > 0 && <Text {...dimP}>กันงานซ้ำแล้ว {deduped} ครั้งใน session นี้</Text>}
@@ -1417,8 +1434,6 @@ export const register: Register = on => {
       )
     }
 
-    const remoteOn = remote.status === 'on' || remote.status === 'starting'
-    const toggleRemote = () => (remoteOn ? stopRemote($) : startRemote($))
     const settingsPage = () => (
       <Box flexDirection="column">
         {card('card:models', [
@@ -1442,24 +1457,6 @@ export const register: Register = on => {
               })}
             </Box>
           ) : null,
-        ])}
-
-        {card('card:remote', [
-          heading(
-            'Remote control',
-            remote.status === 'on'
-              ? remote.isApp
-                ? 'เปิดอยู่สำหรับ session นี้ (เปิดจากแอป)'
-                : 'เปิดอยู่ในโฟลเดอร์นี้ · หยุดเองเมื่อปิด session'
-              : remote.status === 'starting'
-                ? 'กำลังเปิด…'
-                : 'เริ่มงานบนเครื่องนี้จากมือถือหรือ claude.ai/code',
-            undefined,
-            switchBtn('remote', remote.status, remoteOn ? 'ปิด Remote control' : 'เปิด Remote control', toggleRemote),
-          ),
-          remote.url ? <Link href={remote.url} label="เปิดลิงก์" /> : null,
-          remote.status === 'error' ? <Text color="error">เปิดไม่ได้: {remote.detail}</Text> : null,
-          remote.isApp && remote.detail ? <Text color="error">ปิดไม่ได้: {remote.detail}</Text> : null,
         ])}
 
         {card('card:roles', [

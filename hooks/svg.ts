@@ -128,6 +128,18 @@ export function switchSvg(status: RemoteState['status']): string {
   return `<svg ${XMLNS} width="40" height="24" viewBox="0 0 40 24"><rect width="40" height="24" rx="12" fill="${fill}"/><circle cx="${on ? 28 : 12}" cy="12" r="9" fill="#ffffff"/></svg>`
 }
 
+/** icon Remote control: ปิด = เทามีขีดทับ, กำลังเปิด = ส้ม, เปิด = เขียว */
+export function remoteSvg(status: RemoteState['status']): string {
+  const off = status === 'off' || status === 'error'
+  const color = status === 'on' ? '#22c55e' : status === 'starting' ? DARK.amber : status === 'error' ? '#ef4444' : GRAY
+  const laptop = '<path d="M6 15V7.5A2 2 0 0 1 8 5.5h8a2 2 0 0 1 2 2V15"/><path d="M3.5 15h17v1.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>'
+  // ขีดทับเว้นช่องรอบเส้นด้วย mask จะได้ไม่ต้องรู้สีพื้น
+  const body = off
+    ? `<mask id="m"><rect width="24" height="24" fill="#fff"/><path d="M3 3l18 18" stroke="#000" stroke-width="5"/></mask><g mask="url(#m)">${laptop}</g><path d="M4 4l16 16"/>`
+    : laptop
+  return `<svg ${XMLNS} width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`
+}
+
 export function checkSvg(on: boolean): string {
   const body = on
     ? '<rect width="20" height="20" rx="5" fill="#22c55e"/><path d="M5.5 10.3l3 3 6-6.6" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
