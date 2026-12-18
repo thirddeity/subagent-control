@@ -15,6 +15,10 @@ export type ModelChoice =
   | 'inherit'
 export type EffortChoice = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+/** วิธีแบ่งงานที่ต่อท้ายคำอธิบาย Agent tool: ประหยัด / ปกติ / เค้นสมอง */
+export type DelegationMode = 'economy' | 'normal' | 'max'
+export type RingKey = 'week' | 'five' | 'context'
+
 export type RoleRule = { enabled: boolean; model: ModelChoice; effort: EffortChoice }
 
 export type Config = {
@@ -25,8 +29,15 @@ export type Config = {
   maxParallel: number
   /** โหมดประหยัด: % ของ usage 5 ชม. ที่ทุกระดับเปลี่ยนไปใช้ Haiku; 0 = ปิด */
   saverAt: number
-  /** ซ่อนแถบ sub-agents เหนือช่องพิมพ์ (ค่าเก่าที่ไม่มีช่องนี้ = แสดง) */
-  bandHidden?: boolean
+  /**
+   * ซ่อนแถบ sub-agents เหนือช่องพิมพ์ (ไม่มีช่องนี้ = แสดง)
+   * ชื่อเดิม bandHidden มาจากปุ่ม ✕ ที่เอาออกแล้วใน 0.1.21 จึงไม่อ่านค่านั้นอีก ให้แถบกลับมาแสดง
+   */
+  hideBand?: boolean
+  /** ไม่มีช่องนี้ = normal */
+  mode?: DelegationMode
+  /** สีวงแหวน usage ที่ผู้ใช้เลือก (#rrggbb); ไม่มี = สีเริ่มต้น */
+  ringColors?: Partial<Record<RingKey, string>>
 }
 
 export type RunStatus = 'running' | 'done' | 'failed' | 'aborted' | 'denied' | 'unknown'
@@ -42,6 +53,8 @@ export type Run = Tokens & {
   type: string
   description: string
   model: string
+  /** effort ที่ engine ส่งจริง (turn.step) หรือที่ตั้งไว้ของระดับนั้น; ไม่มี = ไม่ทราบ */
+  effort?: string
   background: boolean
   startedAt: number
   endedAt?: number

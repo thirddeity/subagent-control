@@ -141,29 +141,104 @@ export const PICKED = 'rgba(99,102,241,0.22)'
 // คาบหาร 1 วินาทีลงตัว: แผงวาดใหม่ทุกวินาทีแล้วท่าเต้นไม่กระตุก
 const DANCE_CSS = `<style>.dance .bd{animation:sway .5s steps(2) infinite;transform-box:fill-box;transform-origin:50% 100%}.dance .al{animation:arm .5s steps(1) infinite}.dance .ar{animation:arm .5s steps(1) infinite -.25s}.dance .l1{animation:leg .5s steps(1) infinite}.dance .l2{animation:leg .5s steps(1) infinite -.25s}@keyframes sway{0%,100%{transform:translate(-1px,0)}50%{transform:translate(1px,-1px)}}@keyframes arm{50%{transform:translateY(-5px)}}@keyframes leg{50%{transform:translateY(-1px)}}@media (prefers-reduced-motion:reduce){.dance g{animation:none!important}}</style>`
 
-/** Claude ตัวเล็ก: เต้น = กำลังทำ, ยกแขนยิ้ม = เสร็จ, เทากากบาท = ไม่สำเร็จ, เทานิ่ง = ไม่ทราบผล */
-export function claudeSvg(status: Run['status']): string {
+export type Stage = 'light' | 'standard' | 'careful' | 'complex' | 'hardest'
+export const STAGES: Stage[] = ['light', 'standard', 'careful', 'complex', 'hardest']
+
+// ตัวโตขึ้นตามระดับงาน: กว้าง/สูงตัว, ความยาวขา, ตำแหน่งขา, ขนาดแขน, ขนาดตาและระยะตาจากขอบตัว
+const GROWTH: Record<Stage, { w: number; h: number; leg: number; legs: [number, number, number, number]; arm: [number, number]; eye: [number, number]; ex: number }> = {
+  light: { w: 12, h: 9, leg: 2, legs: [0, 3, 7, 10], arm: [3, 3], eye: [3, 4], ex: 2 },
+  standard: { w: 14, h: 11, leg: 3, legs: [1, 4, 8, 11], arm: [3, 4], eye: [2, 3], ex: 3 },
+  careful: { w: 16, h: 12, leg: 4, legs: [1, 5, 9, 13], arm: [4, 4], eye: [2, 3], ex: 3 },
+  complex: { w: 16, h: 14, leg: 5, legs: [1, 5, 9, 13], arm: [4, 4], eye: [2, 3], ex: 3 },
+  hardest: { w: 16, h: 14, leg: 5, legs: [1, 5, 9, 13], arm: [4, 4], eye: [2, 3], ex: 3 },
+}
+
+/** Claude ตัวเล็ก โตขึ้นตามระดับงาน (เด็กเล็ก → นักเรียน → วัยรุ่นใส่แว่น → ผู้ใหญ่ถือหนังสือ → ศาสตราจารย์)
+ *  เต้น = กำลังทำ, ยกแขนยิ้ม = เสร็จ, เทากากบาท = ไม่สำเร็จ, เทานิ่ง = ไม่ทราบผล */
+export function claudeSvg(status: Run['status'], stage: Stage = 'standard'): string {
   const done = status === 'done'
   const live = status === 'running'
   const bad = !done && !live && status !== 'unknown'
-  const body = done || live ? '#D97757' : '#9a9a96'
-  const rects = (fill: string, list: number[][]) =>
-    list.map(([x, y, w, h]) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}"/>`).join('')
+  const lit = done || live
+  const tint = (color: string, grey: string) => (lit ? color : grey)
+  const body = tint('#D97757', '#9a9a96')
+  const rects = (fill: string, list: number[][], extra = '') =>
+    list.map(([x, y, w, h]) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}"${extra}/>`).join('')
+  const { w, h, leg, legs, arm, eye, ex } = GROWTH[stage]
+  // ทุกระดับยืนบนพื้นเดียวกัน (เท้าที่ y=24) ตัวเล็กจึงดูเตี้ย ไม่ใช่ลอย
+  const x0 = 15 - w / 2
+  const top = 25 - leg - h
+  const [ew, eh] = eye
+  const ey = top + (stage === 'light' ? 2 : 3)
+  const eyeX: [number, number] = [x0 + ex, x0 + w - ex - ew]
   const eyes = done
-    ? [[9, 10, 1, 1], [10, 9, 2, 1], [12, 10, 1, 1], [17, 10, 1, 1], [18, 9, 2, 1], [20, 10, 1, 1]]
+    ? eyeX.flatMap(x => [[x - 1, ey + 1, 1, 1], [x, ey, ew, 1], [x + ew, ey + 1, 1, 1]])
     : bad
-      ? [9, 18].flatMap(x => [[x, 9, 1, 1], [x + 2, 9, 1, 1], [x + 1, 10, 1, 1], [x, 11, 1, 1], [x + 2, 11, 1, 1]])
-      : [[10, 9, 2, 3], [18, 9, 2, 3]]
-  const armY = done ? 7 : 12
+      ? eyeX.flatMap((x, i) => {
+          const c = x + (ew === 2 ? i - 1 : 0)
+          return [[c, ey, 1, 1], [c + 2, ey, 1, 1], [c + 1, ey + 1, 1, 1], [c, ey + 2, 1, 1], [c + 2, ey + 2, 1, 1]]
+        })
+      : eyeX.map(x => [x, ey, ew, eh])
+  const [aw, ah] = arm
+  const armY = done ? top + (stage === 'light' ? -1 : 1) : top + Math.round(h * 0.43)
+  const legRects = (a: number, b: number) => rects(body, [a, b].map(o => [x0 + o, 24 - leg, 2, leg]))
+
+  let under = '' // อยู่ใต้ตา
+  let over = '' // อยู่บนตา (แว่น, หมวก, เครา)
+  let leftHand = ''
+  if (stage === 'light') {
+    // จุกผมหยิก แก้มแดง และประกายในตาโต
+    under += rects(body, [[14, top - 1, 2, 1], [15, top - 2, 1, 1], [16, top - 3, 1, 1]])
+    under += rects(tint('#f4a3a0', '#b8b8b4'), [[x0 + 1, top + 6, 2, 1], [x0 + w - 3, top + 6, 2, 1]])
+    if (!done && !bad) over += rects('#fff', eyeX.map(x => [x, ey, 1, 1]))
+  }
+  if (stage === 'standard') {
+    // หมวกแก๊ปนักเรียน ปีกหมวกยื่นไปทางขวา
+    over += rects(tint('#3567c9', '#6e6e6a'), [[x0 + 4, top - 3, w - 8, 1], [x0 + 3, top - 2, w - 6, 1], [x0 + 2, top - 1, w - 4, 1]])
+    over += rects(tint('#24489a', '#5a5a57'), [[x0 + w - 2, top - 1, 4, 1]])
+  }
+  if (stage === 'careful' || stage === 'hardest') {
+    // แว่นกลม: กรอบตัดมุม, เลนส์ใสจาง ๆ
+    under += rects('#fff', eyeX.map(x => [x - 1, ey - 1, 4, 4]), ' fill-opacity="0.35"')
+    over += rects(
+      '#1F1E1D',
+      eyeX.flatMap(x => [[x - 1, ey - 2, 4, 1], [x - 1, ey + 3, 4, 1], [x - 2, ey - 1, 1, 4], [x + 3, ey - 1, 1, 4]]).concat([[eyeX[0] + 4, ey, eyeX[1] - eyeX[0] - 6, 1]]),
+    )
+  }
+  if (stage === 'complex') {
+    // หนังสือในมือซ้าย ขยับไปกับแขน
+    leftHand = rects(tint('#2f6fd1', '#6e6e6a'), [[x0 - 6, armY + 1, 5, 6]]) + rects(tint('#f5efe0', '#d6d6d2'), [[x0 - 2, armY + 2, 1, 4]])
+  }
+  if (stage === 'hardest') {
+    // หมวกครุย พู่สีทอง และเคราขาว
+    over += rects(tint('#4b4b58', '#5e5e5b'), [[x0 + 1, top - 3, w - 2, 1], [x0 - 1, top - 2, w + 2, 1], [x0 + 3, top - 1, w - 6, 1]])
+    over += rects(tint('#f2c14e', '#c8c8c4'), [[15, top - 3, 1, 1], [16, top - 3, x0 + w - 16, 1], [x0 + w, top - 2, 1, 5], [x0 + w - 1, top + 3, 3, 1]])
+    over += rects(tint('#f3eee6', '#d6d6d2'), [[x0 + 4, top + 8, 8, 1], [x0 + 5, top + 9, 6, 2], [x0 + 6, top + 11, 4, 1], [x0 + 7, top + 12, 2, 1]])
+  }
+
   const badge = done
     ? '<circle cx="25" cy="23" r="5.5" fill="#22a05a"/><path d="M22.3 23.1l1.9 1.9 3.4-3.8" fill="none" stroke="#fff" stroke-width="1.5"/>'
     : bad
       ? '<circle cx="25" cy="23" r="5.5" fill="#d0453f"/><path d="M23 21l4 4M27 21l-4 4" stroke="#fff" stroke-width="1.5"/>'
       : ''
-  return `<svg ${XMLNS} width="40" height="38" viewBox="0 0 31 29">${live ? DANCE_CSS : ''}<g class="${live ? 'dance' : ''}"><g class="l1">${rects(body, [[8, 19, 2, 5], [16, 19, 2, 5]])}</g><g class="l2">${rects(body, [[12, 19, 2, 5], [20, 19, 2, 5]])}</g><g class="bd">${rects(body, [[7, 6, 16, 14]])}${rects('#1F1E1D', eyes)}<g class="al">${rects(body, [[3, armY, 4, 4]])}</g><g class="ar">${rects(body, [[23, armY, 4, 4]])}</g></g></g>${badge}</svg>`
+  return `<svg ${XMLNS} width="40" height="38" viewBox="0 0 31 29">${live ? DANCE_CSS : ''}<g class="${live ? 'dance' : ''}"><g class="l1">${legRects(legs[0], legs[2])}</g><g class="l2">${legRects(legs[1], legs[3])}</g><g class="bd">${rects(body, [[x0, top, w, h]])}${under}${rects('#1F1E1D', eyes)}${over}<g class="al">${rects(body, [[x0 - aw, armY, aw, ah]])}${leftHand}</g><g class="ar">${rects(body, [[x0 + w, armY, aw, ah]])}</g></g></g>${badge}</svg>`
 }
 
 export const RING = { week: '#e5344b', five: '#38bdf8', context: '#4ade80' } as const
+/** สีวงแหวนที่เลือกได้ในหน้าตั้งค่า (รวมสีเริ่มต้นทั้งสาม) */
+export const RING_PRESETS = ['#e5344b', '#f97316', '#f59e0b', '#4ade80', '#14b8a6', '#38bdf8', '#6366f1', '#ec4899']
+
+/** สีตัวเลขบนปลายวง: ขาวบนสีเข้ม เข้มบนสีอ่อน (ความสว่างแบบ YIQ) */
+export function inkFor(hex: string): string {
+  const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16))
+  return (r! * 299 + g! * 587 + b! * 114) / 1000 >= 150 ? '#0f172a' : '#ffffff'
+}
+
+/** วงกลมสีเล็ก ๆ ของปุ่มเลือกสี; picked = มีวงรอบ */
+export function swatchSvg(color: string, picked: boolean): string {
+  const ring = picked ? `<circle cx="11" cy="11" r="10" fill="none" stroke="${GRAY}" stroke-width="2"/>` : ''
+  return `<svg ${XMLNS} width="22" height="22" viewBox="0 0 22 22">${ring}<circle cx="11" cy="11" r="${picked ? 6.5 : 8}" fill="${color}"/></svg>`
+}
 export const RINGS_PX = 240
 
 /** วงแหวนซ้อนจากนอกเข้าใน; เลข % อยู่บนปลายวงและเลื่อนตามค่า (ไม่มีค่า = เหลือแค่ราง) */

@@ -3,6 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { findDuplicate, taskKey } from '../hooks/dedupe'
+import { claudeSvg, inkFor } from '../hooks/svg'
 import type { Config, Run } from '../types'
 
 // runtime มี setTimeout แต่ types ของ claude-code ไม่ได้ประกาศไว้
@@ -381,6 +382,21 @@ test('ยอด session นี้: resume แล้วไม่นับ sub-age
   await band.unmount()
 })
 
+test('แถบเหนือช่องพิมพ์: ค่าซ่อนจากปุ่ม ✕ รุ่นเก่าถูกทิ้ง แถบกลับมาแสดง', async ($, on) => {
+  on('clock.now', () => ({ value: Date.now() }))
+  on('ui.render', ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return <Box />
+  })
+  const { store } = await started($, on, { bandHidden: true } as never)
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
+  expect(await band.find({ type: 'Text', text: /ใช้งานอยู่/ })).toBeDefined()
+  await $.command.run({ command: 'subagents', args: 'band' } as never)
+  expect(await band.find({ type: 'Text', text: /ใช้งานอยู่/ })).toBeUndefined()
+  expect((store.data['config-2'] as { hideBand?: boolean }).hideBand).toBe(true)
+  await band.unmount()
+})
+
 test('แถบเหนือช่องพิมพ์: ไม่มีสวิตช์และปุ่มซ่อน, ซ่อน/แสดงได้จากแผง', async ($, on) => {
   // engine วาดแถบว่างเมื่อ mod ส่งต่อ
   on('ui.render', ($, e) => {
@@ -718,4 +734,152 @@ test('หลาย session: อีก session เขียนแทรกระ�
   await $.agent.spawn(spawnArgs('general-purpose', 'alpha parser'))
   // รุ่นเก่าไม่มี version จึงกันจังหวะนี้ไม่ได้
   if (store.versioned) expect((store.data['runs-2'] as Run[]).map(r => r.agentId)).toEqual(['other', 'a1'])
+})
+
+/** ตัดเลขรอบวาดที่แผงใส่ท้ายรูปออก ให้เทียบกับรูปต้นฉบับได้ */
+const plain = (source: unknown) => String(source).replace(/<!--\d+--><\/svg>$/, '</svg>')
+
+test('Tasks: Claude โตตามระดับที่ spawn, type อื่นเป็นระดับทั่วไป และแสดง model · effort', async ($, on) => {
+  let n = 0
+  on('agent.spawn', (_, e) => ({ model: e.model ?? 'x', agentId: `a${++n}` }))
+  mock.store(on)
+  on('agent.register', () => ({ value: undefined }) as never)
+  on('clock.now', () => ({ value: 1_000_000 }))
+  on('turn.step', async function* (_, e) {
+    const usage = { model: 'claude-opus-5-5', input_tokens: 1000, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', usage } as never
+  })
+  await $.agent.spawn(spawnArgs('subagent-control:hardest', 'ออกแบบสถาปัตยกรรม'))
+  await $.agent.spawn(spawnArgs('Explore', 'ค้นไฟล์ทั้งหมด'))
+  await $.agent.spawn(spawnArgs('subagent-control:complex', 'สืบหาสาเหตุ'))
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const poses = (await ui.findAll({ type: 'Svg' })).filter(x => x.props.alt === 'กำลังทำ').map(x => plain(x.props.source))
+  // ใหม่สุดก่อน: complex, Explore (= standard), hardest
+  expect(poses).toEqual([claudeSvg('running', 'complex'), claudeSvg('running', 'standard'), claudeSvg('running', 'hardest')])
+  await ui.unmount()
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    const texts = (await pane.findAll({ type: 'Text', text: /tokens$/ })).map(t => t.text)
+    // ยังไม่มี turn.step: ใช้ effort ที่ตั้งไว้ของระดับ, Explore ไม่รู้ effort จึงไม่แสดง
+    expect(texts).toEqual(['Opus 5.5 · xhigh · 0 วิ · 0 tokens', 'Haiku 5.5 · 0 วิ · 0 tokens', 'Opus 5.5 · max · 0 วิ · 0 tokens'])
+    await pane.unmount()
+  }
+
+  // engine รายงาน effort จริงของ request: ใช้ค่านั้นแทน
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'x', effort: 'high', messageCount: 1, agentId: 'a3' } as never)) void _
+  const term = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await term.find({ type: 'Text', text: /สืบหาสาเหตุ/ }))?.text).toBe('สืบหาสาเหตุ')
+  expect((await term.findAll({ type: 'Text', text: /tokens$/ }))[0]?.text).toBe('Opus 5.5 · high · 0 วิ · 1k tokens')
+  await term.unmount()
+})
+
+test('โหมดแบ่งงาน: ประหยัด / ปกติ / เค้นสมอง เปลี่ยนคำอธิบาย Agent tool จากหน้าตั้งค่าและคำสั่ง', async ($, on) => {
+  on('tool.describe', (_, e) => ({ description: e.description }))
+  on('clock.now', () => ({ value: Date.now() }))
+  const { store } = await started($, on, {})
+  const describe = async () =>
+    (await $.tool.describe({ tool: 'Agent', description: 'Launch a new agent.', provider: { plugin: 'engine', tier: 'core' } } as never)).description
+
+  const normal = await describe()
+  expect(normal).toContain('Delegation mode: normal')
+  expect(normal).toContain('After two return rounds on one task, re-plan or ask the user.')
+  // บรรทัดเดิมยังอยู่ทุกโหมด
+  expect(normal).toContain('name the exact skill in the brief')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'settings' })
+  await ui.select({ key: 'mode', value: 'economy' })
+  const economy = await describe()
+  expect(economy).toContain('Delegation mode: economy')
+  expect(economy).toContain('Never use hardest unless the user asks for it.')
+  expect(economy).not.toContain('Delegation mode: normal')
+  expect((store.data['config-2'] as Config).mode).toBe('economy')
+
+  expect((await $.command.run({ command: 'subagents', args: 'mode max' } as never)).text).toContain('เค้นสมอง')
+  const max = await describe()
+  expect(max).toContain('Delegation mode: max')
+  expect(max).toContain('independent careful-tier review')
+  expect(max).toContain('name the exact skill in the brief')
+  expect((await ui.find({ type: 'Select', key: 'mode' }))?.props.value).toBe('max')
+
+  // ค่าที่ไม่รู้จักไม่เปลี่ยนโหมด
+  expect((await $.command.run({ command: 'subagents', args: 'mode turbo' } as never)).text).toContain('เค้นสมอง')
+  expect(await describe()).toBe(max)
+  expect(new Set([normal, economy, max]).size).toBe(3)
+  await ui.unmount()
+})
+
+test('สีวงแหวน: เลือกสีแล้ววงเปลี่ยน ตัวเลขอ่านออกบนสีนั้น และคืนค่าเริ่มต้นได้', async ($, on) => {
+  expect(inkFor('#e5344b')).toBe('#ffffff')
+  expect(inkFor('#38bdf8')).toBe('#0f172a')
+  expect(inkFor('#4ade80')).toBe('#0f172a')
+  // สีใน store ที่ไม่ใช่ #rrggbb ไม่ถูกใส่ลงใน svg
+  on('clock.now', () => ({ value: Date.now() }))
+  const { store } = await started($, on, { ringColors: { week: '"/><script>' } })
+  await $.session.measure({
+    rateLimits: [
+      { kind: 'five_hour', percentUsed: 40 },
+      { kind: 'seven_day', percentUsed: 60 },
+    ],
+    context: { percent: 20, tokens: 1, window: 200000 },
+  } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const rings = async () => String((await ui.findAll({ type: 'Svg' })).find(x => String(x.props.alt).startsWith('7 วัน'))?.props.source)
+  const before = await rings()
+  expect(before).toContain('stroke="#e5344b"')
+  expect(before).not.toContain('<script')
+
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'ring:five:#f59e0b' })
+  await ui.press({ key: 'ring:week:#6366f1' })
+  await ui.press({ key: 'back' })
+  const after = await rings()
+  expect(after).not.toBe(before)
+  expect(after).toContain('stroke="#f59e0b"')
+  expect(after).not.toContain('stroke="#38bdf8"')
+  expect(after).toContain('stroke="#6366f1"')
+  // อำพันสว่าง = ตัวเลขสีเข้ม, คราม = ตัวเลขขาว
+  expect(after).toContain('fill="#ffffff">60%<')
+  expect(after).toContain('fill="#0f172a">40%<')
+  expect((store.data['config-2'] as Config).ringColors).toEqual({ week: '#6366f1', five: '#f59e0b' })
+
+  await ui.press({ key: 'settings' })
+  expect(nameOf(await ui.find({ type: 'Button', key: 'ring:five:#f59e0b' }))).toContain('ใช้อยู่')
+  await ui.press({ key: 'ring:five:reset' })
+  await ui.press({ key: 'back' })
+  expect(await rings()).toContain('stroke="#38bdf8"')
+  expect((store.data['config-2'] as Config).ringColors).toEqual({ week: '#6366f1' })
+  await ui.unmount()
+})
+
+test('แผงวาดใหม่: รูปทุกรูปไม่ซ้ำกับรอบก่อน แอปจึงไม่ย้ายรูปเก่ามาใช้ (scroll ไม่กระโดด)', async ($, on) => {
+  mock.store(on)
+  on('agent.register', () => ({ value: undefined }) as never)
+  on('clock.now', () => ({ value: 1_000_000 }))
+  on('agent.spawn', (_, e) => ({ model: e.model ?? 'x', agentId: 'a1' }))
+  await $.agent.spawn(spawnArgs('subagent-control:careful', 'รีวิวโค้ด'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const sources = async () => new Set((await ui.findAll({ type: 'Svg' })).map(x => String(x.props.source)))
+  const overlap = (a: Set<string>, b: Set<string>) => [...a].filter(x => b.has(x))
+
+  await ui.press({ key: 'settings' })
+  const a = await sources()
+  expect(a.size > 10).toBe(true)
+  await ui.press({ key: 'bandToggle' })
+  const b = await sources()
+  expect(overlap(a, b)).toEqual([])
+  await ui.press({ key: 'ring:week:#ec4899' })
+  expect(overlap(b, await sources())).toEqual([])
+
+  await ui.press({ key: 'back' })
+  const c = await sources()
+  await ui.press({ key: 'master' })
+  expect(overlap(c, await sources())).toEqual([])
+  // เลื่อนแผงอย่างเดียว: ยังคืนภาพเดิม (รูปเดิม) ไม่วาดใหม่
+  const d = await sources()
+  await ui.redraw({ ...PANE.props, scroll: { offset: 12, bodyRows: 60 } })
+  expect([...(await sources())]).toEqual([...d])
+  await ui.unmount()
 })

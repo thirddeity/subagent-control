@@ -3,6 +3,7 @@ import type { Color, Elements, EngineInterface, Register, RenderElement, TurnUsa
 
 import type {
   Config,
+  DelegationMode,
   EffortChoice,
   HistoryRange,
   LimitSnap,
@@ -10,6 +11,7 @@ import type {
   ModelDay,
   Picker,
   RemoteState,
+  RingKey,
   RoleId,
   RoleRule,
   Run,
@@ -27,22 +29,27 @@ import {
   ICON_USAGE,
   PICKED,
   RING,
+  RING_PRESETS,
   RINGS_PX,
   STACK_H,
   barSvg,
   checkSvg,
   claudeSvg,
   effortIcon,
+  inkFor,
   modelLook,
   ringsSvg,
   splitWidth,
   stackSvg,
+  STAGES,
+  swatchSvg,
   switchSvg,
 } from './svg'
+import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.1.23'
+const VERSION = '0.1.24'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -145,7 +152,9 @@ const DEFAULT_CONFIG: Config = {
   },
   maxParallel: 0,
   saverAt: 0,
-  bandHidden: false,
+  hideBand: false,
+  mode: 'normal',
+  ringColors: {},
 }
 const EMPTY_USAGE: UsageSnap = { at: 0, startedAt: 0, limits: [], contextWindow: 0 }
 
@@ -193,6 +202,22 @@ const SAVER_OPTS = ['0', '50', '70', '80', '90'].map(v => ({
   value: v,
   label: v === '0' ? 'ปิด' : `≥ ${v}%`,
 }))
+const MODE_OPTS: { value: DelegationMode; label: string; hint: string }[] = [
+  { value: 'economy', label: 'ประหยัด', hint: 'แบ่งเฉพาะงานใหญ่ ใช้ระดับต่ำไว้ก่อน รีวิวเบา ๆ' },
+  { value: 'normal', label: 'ปกติ', hint: 'วางแผน แบ่งงานพร้อมกัน รีวิวงานทุกชิ้นแบบจับผิด' },
+  { value: 'max', label: 'เค้นสมอง', hint: 'แบ่งละเอียด ใช้ระดับสูงไว้ก่อน มีคนรีวิวซ้ำอิสระ' },
+]
+const modeOf = (cfg: Config): DelegationMode => (MODE_OPTS.some(o => o.value === cfg.mode) ? cfg.mode! : 'normal')
+const RING_OPTS: { key: RingKey; label: string }[] = [
+  { key: 'week', label: '7 วัน' },
+  { key: 'five', label: '5 ชั่วโมง' },
+  { key: 'context', label: 'Context' },
+]
+/** สีที่เลือกไว้ถ้าเป็น #rrggbb (ค่าใน store ไปอยู่ใน svg จึงไม่รับอย่างอื่น) ไม่งั้นสีเริ่มต้น */
+function ringColor(cfg: Config, k: RingKey): string {
+  const c = cfg.ringColors?.[k]
+  return c && /^#[0-9a-f]{6}$/i.test(c) ? c : RING[k]
+}
 const RANGE_OPTS: { value: HistoryRange; label: string }[] = [
   { value: 'session', label: 'เซสชันนี้' },
   { value: 'today', label: 'วันนี้' },
@@ -212,6 +237,12 @@ function roleOf(type: string): RoleId | undefined {
   if (type === 'Explore') return 'light'
   if (type === 'Plan') return 'careful'
   return type === 'general-purpose' ? 'standard' : undefined
+}
+
+/** ร่าง Claude ตามระดับที่ spawn: เฉพาะ agent ของ mod นี้, type อื่น (Explore, general-purpose ฯลฯ) = standard */
+function stageOf(type: string): Stage {
+  const id = type.startsWith(AGENT_PREFIX) ? type.slice(AGENT_PREFIX.length) : ''
+  return (STAGES as string[]).includes(id) ? (id as Stage) : 'standard'
 }
 
 // ---------- กันงานซ้ำ ----------
@@ -389,7 +420,8 @@ type ConfigPatch = Partial<Omit<Config, 'roles'>> & { roles?: Partial<Record<Rol
 function parseConfig(v: unknown): Config {
   if (!isObj(v)) return DEFAULT_CONFIG
   const c = v as Partial<Config>
-  return { ...DEFAULT_CONFIG, ...c, roles: { ...DEFAULT_CONFIG.roles, ...c.roles } }
+  const { bandHidden: _old, ...rest } = c as Partial<Config> & { bandHidden?: unknown }
+  return { ...DEFAULT_CONFIG, ...rest, roles: { ...DEFAULT_CONFIG.roles, ...c.roles } }
 }
 function patchConfig(c: Config, { roles = {}, ...top }: ConfigPatch): Config {
   const next = { ...c, ...top, roles: { ...c.roles } }
@@ -450,6 +482,41 @@ async function syncAgent($: EngineInterface, id: RoleId, cfg: Config) {
   })
 }
 
+/** วิธีแบ่งงานตามโหมด; normal มาจากวิธีของ savvy-flow (วางแผน → แบ่งงานพร้อมกัน → รีวิวแบบจับผิด ส่งกลับได้ไม่เกิน 2 รอบ) */
+const MODE_POLICY: Record<DelegationMode, string[]> = {
+  economy: [
+    'Delegation mode: economy (the user wants to save usage):',
+    '- Delegate only steps big enough to be worth a brief; do small steps yourself. Prefer one agent over several.',
+    '- Give each a self-contained brief: what to do, where (files, docs), constraints, the definition of done, and how to verify it.',
+    '- Pick the cheapest tier that can do the task; when unsure between two, take the lower one. Never use hardest unless the user asks for it.',
+    '- Review lightly: read the report and the diff, and re-run the verification only if the report is vague. Do not spawn another agent to re-check the work.',
+    '- Accept the work, or return it once with a precise list of defects. After one return round, re-plan or ask the user.',
+    '- Never delegate final judgment or design decisions: workers report, you decide.',
+  ],
+  normal: [
+    'Delegation mode: normal:',
+    '- Plan first: split the request into tasks, each with a self-contained brief: what to do, where (files, docs), constraints, the definition of done, and how to verify it.',
+    '- Pick the cheapest tier that gets the task right the first time; when unsure between two, take the higher one. hardest is a reserve: use it only when a task clearly qualifies.',
+    '- complex is for insight, careful for thoroughness. A task that needs both is split: complex investigates and writes the brief, careful implements it.',
+    '- Run independent tasks in parallel in one message; chain dependent ones, passing each result into the next brief.',
+    '- Do not implement in parallel with your workers: while they run, wait for them or prepare the next briefs.',
+    '- Review every worker report adversarially, as a claim and not a fact: read the actual diff or output, check it against the brief, and re-run the verification when that is cheap. Do not spawn another agent just to re-check the same work.',
+    '- Then accept it, or return it to the same or a higher tier with a precise list of defects. After two return rounds on one task, re-plan or ask the user.',
+    '- Never delegate final judgment or design decisions: workers report, you decide.',
+  ],
+  max: [
+    'Delegation mode: max (the user wants the most thorough result):',
+    '- Plan first and split the work finely: one clear goal per task, each with a self-contained brief: what to do, where (files, docs), constraints, the definition of done, and how to verify it.',
+    '- When unsure between two tiers, take one tier higher. hardest is for tasks that clearly need it or that a lower tier failed.',
+    '- complex is for insight, careful for thoroughness. A task that needs both is split: complex investigates and writes the brief, careful implements it.',
+    '- Run independent tasks in parallel in one message; chain dependent ones. Do not implement in parallel with your workers.',
+    '- Review every worker report adversarially yourself: read the actual diff or output, check it against the brief, and always re-run the verification yourself.',
+    '- For every non-trivial change, also start one independent careful-tier review of the result: a fresh agent given the code and the brief, not your conclusion. This is the one extra review; do not re-dispatch it for the same code.',
+    '- Then accept it, or return it to the same or a higher tier with a precise list of defects. After two return rounds on one task, re-plan or ask the user.',
+    '- Never delegate final judgment or design decisions: workers report, you decide.',
+  ],
+}
+
 /** คำสั่งใน system prompt ตอนเปิด sub-agents (ว่าง = ไม่ใส่) */
 function delegationPolicy(cfg: Config): string {
   if (!cfg.enabled) return ''
@@ -465,8 +532,8 @@ function delegationPolicy(cfg: Config): string {
     'Use the Agent tool with these sub-agent types (each already runs on the model and effort the user picked for it):',
     ...lines,
     'Tiers are by difficulty, not by kind of work: each takes code, documents, research, design, planning, review or commands.',
+    ...MODE_POLICY[modeOf(cfg)],
     'How to delegate:',
-    '- Pick the cheapest tier that gets the task right the first time; when unsure between two, take the higher one. Needs insight -> complex; needs thoroughness -> careful.',
     '- Delegate every step worth a brief of its own; keep only quick single-file edits, one-off commands and the final integration in this thread.',
     '- Prefer these types over the built-in Explore, Plan and general-purpose agents.',
     '- Say in the brief what kind of work it is and what to return. For a review, search, research or plan, write "do not edit files": no tier is locked to read-only.',
@@ -476,7 +543,7 @@ function delegationPolicy(cfg: Config): string {
     '- One agent per task: never start a second agent, of any tier, on the same task while one is running, and never redo a review or search finished in this session unless the code changed since. Before each spawn, recall which agents are still running (background ones too, and after a context summary) and wait for them or message them with SendMessage instead. A duplicate spawn is denied with the agent it collides with.',
     '- Review each piece once. Re-review only what changed after the review, and say what changed in the brief; never re-dispatch the same review batch.',
     '- Give each a self-contained brief (goal, files, what is already known, what to report back), since it does not see this conversation.',
-    '- Check what a sub-agent reports yourself (read its diff or output) before you tell the user it is done; do not spawn another agent just to re-check the same work.',
+    '- Check what a sub-agent reports yourself before you tell the user it is done.',
     '- If a spawn is denied because the user capped how many run at once or turned a tier off, do that step yourself. If it is denied as a duplicate, do not do that work yourself either; wait for or reuse the other agent\'s result.',
     '- When the user asks whether sub-agents are being used, answer from the Agent calls you actually made.',
   ].join('\n')
@@ -596,13 +663,27 @@ async function stopRemote($: EngineInterface) {
 
 // ---------- register ----------
 
-/** ปุ่มรูปที่แผงกับแถบใช้ร่วมกัน; ที่ใส่รูปในปุ่มไม่ได้จะเป็นปุ่มข้อความ */
-function widgets(els: Elements[keyof Elements], surface: string) {
+/** นับรอบที่แผงวาดจริง (ไม่นับรอบที่คืนภาพเดิมจาก cache) */
+let paneDraws = 0
+
+/**
+ * ปุ่มรูปที่แผงกับแถบใช้ร่วมกัน; ที่ใส่รูปในปุ่มไม่ได้จะเป็นปุ่มข้อความ
+ * draw (เฉพาะแผง): ใส่เลขรอบวาดในทุกรูป แอป desktop ย้าย <img> ที่ src ซ้ำจากแผงเก่าไปแผงใหม่
+ * ระหว่างสลับ แผงเก่าหดตอนปุ่มที่กดยังถือ focus แล้ว scroll กระโดด; src ไม่ซ้ำ = ไม่ย้าย
+ */
+function widgets(els: Elements[keyof Elements], surface: string, draw?: number) {
   const { Box, Button } = els
   // terminal มี Svg ในตารางแต่วาดเป็นกล่องว่าง
   const Svg = surface !== 'terminal' && 'Svg' in els ? els.Svg : undefined
   const svg = (source: string, alt: string, width?: number, height?: number) =>
-    Svg ? <Svg source={source} alt={alt} width={width} height={height} /> : null
+    Svg ? (
+      <Svg
+        source={draw === undefined ? source : source.replace(/<\/svg>\s*$/, `<!--${draw}--></svg>`)}
+        alt={alt}
+        width={width}
+        height={height}
+      />
+    ) : null
   // Claude Code รุ่นเก่า (เช่น 2.1.325) ไม่รับ Svg ในปุ่มและทิ้งทั้งแผง: ลองก่อน ไม่ได้ก็ใช้ข้อความ
   const canIcon = (() => {
     try {
@@ -664,8 +745,9 @@ export const register: Register = on => {
 
     await $.command.register({
       name: 'subagents',
-      description: 'เปิด/ปิดแผง sub-agents (on/off = เปิดปิดการใช้ sub-agents, band = ซ่อน/แสดงแถบเหนือช่องพิมพ์)',
-      argumentHint: '[on|off|band]',
+      description:
+        'เปิด/ปิดแผง sub-agents (on/off = เปิดปิดการใช้ sub-agents, band = ซ่อน/แสดงแถบเหนือช่องพิมพ์, mode = economy/normal/max)',
+      argumentHint: '[on|off|band|mode <economy|normal|max>]',
     })
     $.clock.every(1000, () => {
       void (async () => {
@@ -717,8 +799,19 @@ export const register: Register = on => {
       return { text: arg === 'on' ? 'sub-agents: เปิดใช้งานแล้ว' : 'sub-agents: ปิดแล้ว Claude จะทำงานเองใน thread หลัก' }
     }
     if (arg === 'band') {
-      const v = await setConfig($, { bandHidden: !(await read($, configAtom)).bandHidden })
-      return { text: v.bandHidden ? 'ซ่อนแถบ sub-agents เหนือช่องพิมพ์แล้ว' : 'แสดงแถบ sub-agents เหนือช่องพิมพ์แล้ว' }
+      const v = await setConfig($, { hideBand: !(await read($, configAtom)).hideBand })
+      return { text: v.hideBand ? 'ซ่อนแถบ sub-agents เหนือช่องพิมพ์แล้ว' : 'แสดงแถบ sub-agents เหนือช่องพิมพ์แล้ว' }
+    }
+    if (arg === 'mode' || arg.startsWith('mode ')) {
+      const want = arg.slice(4).trim()
+      const opt = MODE_OPTS.find(o => o.value === want)
+      if (!opt) {
+        const now = modeOf(await read($, configAtom))
+        const cur = MODE_OPTS.find(o => o.value === now)!
+        return { text: `โหมดแบ่งงานตอนนี้: ${cur.label} (${cur.value}) · ใช้ /subagents mode economy|normal|max` }
+      }
+      await setConfig($, { mode: opt.value })
+      return { text: `โหมดแบ่งงาน: ${opt.label} (มีผลกับคำอธิบาย Agent tool ตั้งแต่ข้อความถัดไป)` }
     }
     if (await read($, paneOpenAtom)) {
       await closePane($)
@@ -799,6 +892,8 @@ export const register: Register = on => {
       type: e.subagentType,
       description: e.description,
       model: e.model ?? '',
+      // effort ที่ตั้งให้ระดับนี้มีผลเฉพาะ agent type ของ mod นี้ (syncAgent); turn.step แทนด้วยค่าจริงทีหลัง
+      ...(rule && e.subagentType.startsWith(AGENT_PREFIX) && rule.effort !== 'default' ? { effort: rule.effort } : {}),
       background: e.background,
       startedAt: now,
       status: 'running',
@@ -881,7 +976,8 @@ export const register: Register = on => {
     const result = yield* next(e)
     const u = result.usage
     if (id !== undefined && u) {
-      await edit(r => ({ ...r, model: u.model, pending: addTokens(r.pending ?? NO_TOKENS, toTokens(u)) }))
+      const effort = e.effort === undefined ? undefined : String(e.effort)
+      await edit(r => ({ ...r, model: u.model, effort: effort ?? r.effort, pending: addTokens(r.pending ?? NO_TOKENS, toTokens(u)) }))
     }
     return result
   })
@@ -932,7 +1028,7 @@ export const register: Register = on => {
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
     const cfg = await read($, configAtom)
-    if (cfg.bandHidden) return next(e)
+    if (cfg.hideBand) return next(e)
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
     const { Svg, svg } = widgets(els, e.surface)
@@ -996,9 +1092,6 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
     const { Box, Text, Button, Select, Link } = els
-    const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn } = widgets(els, e.surface)
-    // ธีมมืดแบบการ์ด (แบบที่ 3) วาดบนพื้นที่มี Svg; terminal คงหน้าตาเดิม
-    const rich = Svg !== undefined
     const tab = await read($, tabAtom)
     const cfg = await read($, configAtom)
     const runs = await read($, runsAtom)
@@ -1018,6 +1111,9 @@ export const register: Register = on => {
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
     const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, remote, range, notice, deduped, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
+    const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn } = widgets(els, e.surface, ++paneDraws)
+    // ธีมมืดแบบการ์ด (แบบที่ 3) วาดบนพื้นที่มี Svg; terminal คงหน้าตาเดิม
+    const rich = Svg !== undefined
     const now = await $.clock.now()
     const barW = Math.max(8, Math.min(20, cols - 26))
     const live = runs.filter(r => isLive(r, now))
@@ -1198,14 +1294,15 @@ export const register: Register = on => {
       const sub = !l ? 'ไม่มีข้อมูล' : left ? `รีเซ็ต${left}` : reset || (kind === 'five_hour' ? 'ยังไม่เริ่มรอบใหม่' : '')
       return { label: LIMIT_LABEL[kind] ?? kind, pct: l?.percent, color, ink, sub }
     }
+    const ring = { week: ringColor(cfg, 'week'), five: ringColor(cfg, 'five'), context: ringColor(cfg, 'context') }
     const rings = [
-      limitRing('seven_day', RING.week, '#ffffff'),
-      limitRing('five_hour', RING.five, '#042c53'),
+      limitRing('seven_day', ring.week, inkFor(ring.week)),
+      limitRing('five_hour', ring.five, inkFor(ring.five)),
       {
         label: 'Context',
         pct: usage.contextWindow > 0 ? (usage.contextPercent ?? 0) : undefined,
-        color: RING.context,
-        ink: '#173404',
+        color: ring.context,
+        ink: inkFor(ring.context),
         sub: usage.contextWindow > 0 ? `${fmtTok(usage.contextTokens ?? 0)} / ${fmtTok(usage.contextWindow)}` : 'ไม่มีข้อมูล',
       },
     ]
@@ -1267,11 +1364,12 @@ export const register: Register = on => {
             const [mark, color] = TASK_MARK[st]
             return (
               <Box key={`run:${r.agentId}`} flexDirection="row" alignItems={rich ? 'center' : 'flex-start'} gap={1}>
-                <Box flexShrink={0}>{rich ? svg(claudeSvg(st), STATUS_LABEL[st], 40, 38) : <Text color={color}>{mark}</Text>}</Box>
+                <Box flexShrink={0}>{rich ? svg(claudeSvg(st, stageOf(r.type)), STATUS_LABEL[st], 40, 38) : <Text color={color}>{mark}</Text>}</Box>
                 <Box flexDirection="column" flexGrow={1} flexShrink={1}>
                   <Text bold>{r.description || r.type}</Text>
                   <Text {...dimP}>
-                    {modelName(r.model)} · {fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))} · {fmtTok(totalTok(r))} tokens
+                    {modelName(r.model)}
+                    {r.effort ? ` · ${r.effort}` : ''} · {fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))} · {fmtTok(totalTok(r))} tokens
                   </Text>
                 </Box>
               </Box>
@@ -1430,11 +1528,25 @@ export const register: Register = on => {
           </Box>,
         ])}
 
+        {card('card:mode', [
+          heading(
+            'โหมดแบ่งงาน',
+            MODE_OPTS.find(o => o.value === modeOf(cfg))!.hint,
+            undefined,
+            <Select
+              key="mode"
+              options={MODE_OPTS.map(({ value, label }) => ({ value, label }))}
+              value={modeOf(cfg)}
+              onSelect={v => setConfig($, { mode: v as DelegationMode })}
+            />,
+          ),
+        ])}
+
         {card('card:limits', [
           heading('ขีดจำกัด'),
           field(
             'f:saver',
-            'โหมดประหยัด',
+            'สลับเป็น Haiku',
             <Select
               key="saver"
               options={SAVER_OPTS}
@@ -1482,10 +1594,45 @@ export const register: Register = on => {
             'แถบเหนือช่องพิมพ์',
             'แสดงสถานะเหนือช่องพิมพ์',
             undefined,
-            switchBtn('bandToggle', cfg.bandHidden ? 'off' : 'on', cfg.bandHidden ? 'แสดงแถบ' : 'ซ่อนแถบ', () =>
-              setConfig($, { bandHidden: !cfg.bandHidden }),
+            switchBtn('bandToggle', cfg.hideBand ? 'off' : 'on', cfg.hideBand ? 'แสดงแถบ' : 'ซ่อนแถบ', () =>
+              setConfig($, { hideBand: !cfg.hideBand }),
             ),
           ),
+        ])}
+
+        {card('card:rings', [
+          heading('สีวงแหวน usage'),
+          ...RING_OPTS.map(({ key: k, label }) => {
+            const cur = ringColor(cfg, k)
+            const pick = (c: string) => setConfig($, { ringColors: { ...cfg.ringColors, [k]: c } })
+            return (
+              <Box key={`ring:${k}`} flexDirection="column">
+                <Text>{label}</Text>
+                <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1}>
+                  {RING_PRESETS.map(c =>
+                    canIcon ? (
+                      bareBtn(`ring:${k}:${c}`, c === cur ? `${label} ${c} (ใช้อยู่)` : `${label} ${c}`, () => pick(c), svg(swatchSvg(c, c === cur), '', 22, 22))
+                    ) : (
+                      <Button key={`ring:${k}:${c}`} plain onPress={() => pick(c)}>
+                        <Text color={c}>{c === cur ? '◉' : '●'}</Text>
+                      </Button>
+                    ),
+                  )}
+                  <Button
+                    key={`ring:${k}:reset`}
+                    variant="secondary"
+                    dimColor
+                    onPress={() => {
+                      const { [k]: _drop, ...rest } = cfg.ringColors ?? {}
+                      return setConfig($, { ringColors: rest })
+                    }}
+                  >
+                    ค่าเริ่มต้น
+                  </Button>
+                </Box>
+              </Box>
+            )
+          }),
         ])}
 
         <Box flexDirection="row" gap={1} marginTop={1}>
@@ -1497,7 +1644,7 @@ export const register: Register = on => {
             variant="secondary"
             dimColor
             onPress={async () => {
-              const v = await setConfig($, { ...DEFAULT_CONFIG, enabled: cfg.enabled, bandHidden: cfg.bandHidden })
+              const v = await setConfig($, { ...DEFAULT_CONFIG, enabled: cfg.enabled, hideBand: cfg.hideBand })
               for (const r of ROLES) await syncAgent($, r.id, v)
             }}
           >
