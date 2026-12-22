@@ -127,6 +127,11 @@ test('ระดับกำหนด model: Plan→ละเอียด, genera
   await term.select({ key: 'model:standard', value: 'claude-haiku-5-5' })
   await $.agent.spawn(spawnArgs('general-purpose', 'summarize meeting notes'))
   expect(models[5]).toBe('claude-haiku-5-5')
+  for (const m of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+    await term.select({ key: 'model:standard', value: m })
+    await $.agent.spawn(spawnArgs('general-purpose', `งานของ ${m}`))
+    expect(models.at(-1)).toBe(m)
+  }
   await term.unmount()
 })
 
@@ -894,5 +899,24 @@ test('แผงวาดใหม่: รูปทุกรูปไม่ซ้
   const d = await sources()
   await ui.redraw({ ...PANE.props, scroll: { offset: 12, bodyRows: 60 } })
   expect([...(await sources())]).toEqual([...d])
+  await ui.unmount()
+})
+
+test('ตัวเลือก model/effort ลอยทับหน้า: กาง สลับ หุบ แล้วความสูงแผงไม่เปลี่ยน (scroll ไม่กระตุก)', async ($, on) => {
+  mock.store(on)
+  on('agent.register', () => ({ value: undefined }) as never)
+  on('clock.now', () => ({ value: 1_000_000 }))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'settings' })
+  if (!(await ui.find({ type: 'Button', key: 'model:standard' }))) return ui.unmount() // รุ่นที่ไม่รับ Svg ในปุ่มใช้ Select
+  for (const key of ['model:hardest', 'effort:light']) {
+    await ui.press({ key })
+    // ที่ยึดสูง 0 ในแถว + กล่องลอย: ไม่กินที่ในหน้า
+    expect((await ui.find({ type: 'Box', key: `options:${key.split(':')[1]}` }))?.props.height).toBe(0)
+    const float = await ui.find({ type: 'Box', key: `float:${key.split(':')[1]}` })
+    expect(float?.props.position).toBe('absolute')
+    expect(float?.props.backgroundColor).toBeDefined()
+  }
+  expect(await ui.find({ type: 'Box', key: 'options:hardest' })).toBeUndefined()
   await ui.unmount()
 })

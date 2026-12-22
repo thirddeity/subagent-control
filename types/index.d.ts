@@ -8,7 +8,9 @@ export type Picker = '' | `${'model' | 'effort'}:${RoleId}`
 /** isApp = Remote Control ของ session นี้ที่แอป Claude เปิดเอง ไม่ใช่ process ที่แผงเปิด */
 export type RemoteState = { status: 'off' | 'starting' | 'on' | 'error'; url?: string; detail?: string; isApp?: boolean }
 export type ModelChoice =
+  | 'claude-opus-5-6'
   | 'claude-opus-5-5'
+  | 'claude-sonnet-5-6'
   | 'claude-sonnet-5-5'
   | 'claude-haiku-5-5'
   | 'claude-fable-5-2'

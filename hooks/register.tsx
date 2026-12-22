@@ -50,7 +50,7 @@ import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.2.0'
+const VERSION = '0.2.1'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -181,7 +181,9 @@ const usageAtom = atom({ plugin: 'subagent-control', key: 'usage' } as const, EM
 })
 
 const MODEL_OPTS: { value: ModelChoice; label: string }[] = [
+  { value: 'claude-opus-5-6', label: 'Opus 5.6' },
   { value: 'claude-opus-5-5', label: 'Opus 5.5' },
+  { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6' },
   { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
   { value: 'claude-haiku-5-5', label: 'Haiku 5.5' },
   { value: 'claude-fable-5-2', label: 'Fable 5.2' },
@@ -1409,27 +1411,42 @@ export const register: Register = on => {
         what === 'model'
           ? MODEL_OPTS.map(o => ({ ...o, icon: modelLook(o.label).icon }))
           : EFFORT_OPTS.map(o => ({ ...o, icon: effortIcon(o.value) }))
+      // ลอยทับแถวถัดไปจากที่ยึดสูง 0: ถ้าแทรกในหน้า ความสูงแผงเปลี่ยนทุกครั้งที่กาง/หุบ แล้ว scroll กระตุก
       return (
-        <Box key={`options:${id}`} flexDirection="row" flexWrap="wrap" gap={1}>
-          {list.map(o => (
-            bareBtn(
-              `pick:${what}:${o.value}`,
-              o.value === rule[what] ? `${o.label} (ใช้อยู่)` : o.label,
-              async () => {
-                await setRole($, id, { [what]: o.value })
-                await update($, pickerAtom, (): Picker => '')
-              },
-              <Box
-                flexDirection="column"
-                alignItems="center"
-                paddingX={1}
-                backgroundColor={o.value === rule[what] ? PICKED : undefined}
-              >
-                {svg(o.icon, '', 18, 18)}
-                <Text>{o.label}</Text>
-              </Box>,
-            )
-          ))}
+        <Box key={`options:${id}`} height={0}>
+          <Box
+            key={`float:${id}`}
+            position="absolute"
+            top={0}
+            left={0}
+            right={0}
+            flexDirection="row"
+            flexWrap="wrap"
+            gap={1}
+            padding={1}
+            borderStyle="round"
+            backgroundColor="userMessageBackground"
+          >
+            {list.map(o => (
+              bareBtn(
+                `pick:${what}:${o.value}`,
+                o.value === rule[what] ? `${o.label} (ใช้อยู่)` : o.label,
+                async () => {
+                  await setRole($, id, { [what]: o.value })
+                  await update($, pickerAtom, (): Picker => '')
+                },
+                <Box
+                  flexDirection="column"
+                  alignItems="center"
+                  paddingX={1}
+                  backgroundColor={o.value === rule[what] ? PICKED : undefined}
+                >
+                  {svg(o.icon, '', 18, 18)}
+                  <Text>{o.label}</Text>
+                </Box>,
+              )
+            ))}
+          </Box>
         </Box>
       )
     }
@@ -1466,7 +1483,7 @@ export const register: Register = on => {
               const rule = cfg.roles[def.id]
               const toggle = () => setRole($, def.id, { enabled: !rule.enabled })
               return (
-                <Box key={`level:${def.id}`} flexDirection="column" gap={rich ? 1 : 0}>
+                <Box key={`level:${def.id}`} flexDirection="column">
                   {field(
                     `row:${def.id}`,
                     <Box flexDirection="row">
