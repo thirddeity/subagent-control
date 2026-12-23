@@ -1,10 +1,7 @@
 export type Tab = 'main' | 'settings'
-export type HistoryRange = 'session' | 'today' | 'week' | 'all'
 
 /** ระดับความยากของงาน (ไม่ใช่ประเภทงาน) */
-export type RoleId = 'hardest' | 'complex' | 'careful' | 'standard' | 'light'
-/** ตัวเลือก icon ที่กางอยู่ในหน้าตั้งค่า */
-export type Picker = '' | `${'model' | 'effort'}:${RoleId}`
+export type RoleId = 'careful' | 'standard' | 'light'
 /** isApp = Remote Control ของ session นี้ที่แอป Claude เปิดเอง ไม่ใช่ process ที่แผงเปิด */
 export type RemoteState = { status: 'off' | 'starting' | 'on' | 'error'; url?: string; detail?: string; isApp?: boolean }
 export type ModelChoice =
@@ -19,9 +16,11 @@ export type EffortChoice = 'default' | 'low' | 'medium' | 'high' | 'xhigh' | 'ma
 
 /** วิธีแบ่งงานที่ต่อท้ายคำอธิบาย Agent tool: ประหยัด / ปกติ / เค้นสมอง */
 export type DelegationMode = 'economy' | 'normal' | 'max'
-export type RingKey = 'week' | 'five' | 'context'
+/** หลอดโควตาในหน้าหลัก */
+export type QuotaKey = 'five' | 'week' | 'context'
 
-export type RoleRule = { enabled: boolean; model: ModelChoice; effort: EffortChoice }
+/** enabled เป็น true เสมอ: รุ่น 0.x อ่าน store เดียวกันและถือว่าไม่มีช่องนี้ = ปิด */
+export type RoleRule = { enabled: true; model: ModelChoice; effort: EffortChoice }
 
 export type Config = {
   /** สวิตช์หลัก: ปิดแล้ว Claude แตก sub-agent ไม่ได้ */
@@ -29,8 +28,6 @@ export type Config = {
   roles: Record<RoleId, RoleRule>
   /** จำนวน sub-agent ที่ทำงานพร้อมกันได้; 0 = ไม่จำกัด */
   maxParallel: number
-  /** โหมดประหยัด: % ของ usage 5 ชม. ที่ทุกระดับเปลี่ยนไปใช้ Haiku; 0 = ปิด */
-  saverAt: number
   /**
    * ซ่อนแถบ sub-agents เหนือช่องพิมพ์ (ไม่มีช่องนี้ = แสดง)
    * ชื่อเดิม bandHidden มาจากปุ่ม ✕ ที่เอาออกแล้วใน 0.1.21 จึงไม่อ่านค่านั้นอีก ให้แถบกลับมาแสดง
@@ -38,8 +35,8 @@ export type Config = {
   hideBand?: boolean
   /** ไม่มีช่องนี้ = normal */
   mode?: DelegationMode
-  /** สีวงแหวน usage ที่ผู้ใช้เลือก (#rrggbb); ไม่มี = สีเริ่มต้น */
-  ringColors?: Partial<Record<RingKey, string>>
+  /** สีหลอดโควตาที่ผู้ใช้เลือก (#rrggbb); ไม่มี = สีเริ่มต้น */
+  quotaColors?: Partial<Record<QuotaKey, string>>
 }
 
 export type RunStatus = 'running' | 'done' | 'failed' | 'aborted' | 'denied' | 'unknown'
@@ -94,9 +91,15 @@ declare module 'claude-code' {
   interface PluginState {
     'subagent-control': {
       tab: Tab
-      picker: Picker
+      /** กลุ่ม "เพิ่มเติม" ในหน้าตั้งค่ากางอยู่ */
+      more: boolean
+      /** หลอดที่กำลังเลือกสี; '' = ปิดช่องเลือกสี */
+      picker: QuotaKey | ''
+      /** รหัสสีที่พิมพ์มาใช้ไม่ได้ */
+      colorNote: string
+      /** แอปวาด Client ไม่ได้: ใช้ตัวเลือกแบบธรรมดาแทน */
+      noClient: boolean
       remote: RemoteState
-      range: HistoryRange
       paneOpen: boolean
       notice: string
       deduped: number

@@ -15,9 +15,9 @@ test('every stage and status draws a self-contained svg', () => {
     }
 })
 
-test('the five stages look different', () => {
-  expect(STAGES).toEqual(['light', 'standard', 'careful', 'complex', 'hardest'])
-  for (const st of STATUSES) expect(new Set(STAGES.map(stage => claudeSvg(st, stage))).size).toBe(5)
+test('the three stages look different', () => {
+  expect(STAGES).toEqual(['light', 'standard', 'careful'])
+  for (const st of STATUSES) expect(new Set(STAGES.map(stage => claudeSvg(st, stage))).size).toBe(3)
 })
 
 test('only running dances', () => {

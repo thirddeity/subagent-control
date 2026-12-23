@@ -1,7 +1,7 @@
 {
   "name": "subagent-control",
-  "version": "0.2.1",
-  "description": "แผง sub-agents: เปิด/ปิด sub-agents, ตั้ง model และ effort ตามระดับความยากของงาน 5 ระดับ, วงแหวน usage 7 วัน / 5 ชม. / context, ประวัติ token รายตัว และปุ่ม Remote control",
+  "version": "1.0.0",
+  "description": "แผง sub-agents: เปิด/ปิด sub-agents, ตั้งโมเดลและ effort ตามความยากของงาน 3 ระดับ, โควตา 5 ชั่วโมง / 7 วัน / Context, งานและ token ของแต่ละตัว และปุ่ม Remote control",
   "types": "./types/index.d.ts",
   "icon": "./.claude-plugin/icon.png"
 }

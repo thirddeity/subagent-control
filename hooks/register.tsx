@@ -5,13 +5,11 @@ import type {
   Config,
   DelegationMode,
   EffortChoice,
-  HistoryRange,
   LimitSnap,
   ModelChoice,
   ModelDay,
-  Picker,
+  QuotaKey,
   RemoteState,
-  RingKey,
   RoleId,
   RoleRule,
   Run,
@@ -21,40 +19,35 @@ import type {
 } from '../types'
 import { duplicateReason, findDuplicate, taskKey } from './dedupe'
 import {
-  BAR_H,
-  DARK,
   ICON_BACK,
-  ICON_CUBE,
   ICON_GEAR,
-  ICON_USAGE,
-  PICKED,
-  RING,
-  RING_PRESETS,
-  RINGS_PX,
-  STACK_H,
+  QUOTA_COLORS,
   barSvg,
-  checkSvg,
+  chevronSvg,
   claudeSvg,
-  effortIcon,
-  inkFor,
-  modelLook,
-  ringsSvg,
+  meterSvg,
+  modelColor,
+  PANE_KEY_W,
+  paneKeySvg,
+  remoteSvg,
+  PRESET_COLORS,
   splitWidth,
   stackSvg,
-  STAGES,
   swatchSvg,
+  toHex,
   switchSvg,
-  remoteSvg,
 } from './svg'
 import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '0.2.1'
+const VERSION = '1.0.0'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
 const MAX_MODEL_DAYS = 400
+/** จำนวนงานที่จบแล้วที่แสดงในหน้าหลัก */
+const MAX_ENDED = 15
 const STALE_MS = 2 * 60 * 60 * 1000
 
 // ---------- roles ----------
@@ -82,34 +75,15 @@ const WORKER_PROMPT = [
 // เรียงจากยากไปเบา; แบ่งตามความยาก ไม่ใช่ประเภทงาน จึงรับงานเอกสาร/ออกแบบ/ค้นคว้าได้ทุกระดับ
 const ROLES: RoleDef[] = [
   {
-    id: 'hardest',
-    name: 'ยากที่สุด',
-    hint: 'ปัญหาที่ระดับอื่นแก้ไม่ได้',
-    forModel:
-      'Hardest tier, any kind of work: problems that resisted a lower tier, very subtle logic, or the most demanding design or analysis. A reserve: use only when the task clearly needs it.',
-    when: 'a problem a lower tier already failed at, or one that is clearly exceptional. A reserve, not a default',
-    prompt: 'This task is exceptionally hard. Find and confirm the real cause or core difficulty before you commit to an approach.',
-    defaults: { enabled: true, model: 'claude-opus-5-5', effort: 'max' },
-  },
-  {
-    id: 'complex',
-    name: 'ซับซ้อน',
-    hint: 'ยังไม่รู้คำตอบ ต้องสืบหรือคิดเอง',
-    forModel:
-      'Complex tier, any kind of work: the answer or approach is not known yet. Root-cause investigation, unfamiliar code, architecture, a new design direction, open-ended research.',
-    when: 'work that needs insight: unclear cause, unfamiliar material, a design or plan from scratch, anything where a wrong first approach is expensive',
-    prompt: 'The approach is not known yet. Explore first, weigh the alternatives, and explain why you chose yours.',
-    defaults: { enabled: true, model: 'claude-opus-5-5', effort: 'xhigh' },
-  },
-  {
     id: 'careful',
-    name: 'ละเอียด',
-    hint: 'รู้วิธีแล้ว แต่พลาดไม่ได้',
+    name: 'ยาก',
+    hint: 'ต้องสืบ คิดเอง หรือพลาดไม่ได้',
     forModel:
-      'Careful tier, any kind of work: the approach is clear but mistakes are costly. Reviews of code or documents, delicate refactors, work with many edge cases.',
-    when: 'work that needs thoroughness: reviews, delicate multi-file changes, documents where details matter',
-    prompt: 'Mistakes are costly here. List what must stay true and the edge cases before you start, and check each one at the end.',
-    defaults: { enabled: true, model: 'claude-opus-5-5', effort: 'high' },
+      'Careful tier, any kind of hard work: the answer or approach is not known yet, or mistakes are costly. Root-cause investigation, unfamiliar code, architecture, a new design direction, reviews of code or documents, delicate refactors, problems a lower tier failed at.',
+    when: 'hard work: unclear cause, unfamiliar material, a design or plan from scratch, reviews, delicate multi-file changes, anything where a wrong first approach or a mistake is expensive, or a problem a lower tier failed at',
+    prompt:
+      'This task is hard: the approach may not be known yet, or mistakes are costly. Find and confirm the real cause or core difficulty before you commit to an approach, and explain why you chose yours. List what must stay true and the edge cases before you start, and check each one at the end.',
+    defaults: { enabled: true, model: 'claude-opus-5-6', effort: 'high' },
   },
   {
     id: 'standard',
@@ -119,7 +93,7 @@ const ROLES: RoleDef[] = [
       'Standard tier, any kind of work with a clear brief: implement a feature, write a document, build a screen from a decided design, look something up and summarize it.',
     when: 'ordinary work with a clear brief, including writing documents, building a decided design and focused research',
     prompt: 'The brief is clear. Follow it and stay consistent with what is already there.',
-    defaults: { enabled: true, model: 'claude-sonnet-5-5', effort: 'medium' },
+    defaults: { enabled: true, model: 'claude-sonnet-5-6', effort: 'medium' },
   },
   {
     id: 'light',
@@ -132,8 +106,11 @@ const ROLES: RoleDef[] = [
     defaults: { enabled: true, model: 'claude-haiku-5-5', effort: 'low' },
   },
 ]
-/** ชื่อ role ก่อนเปลี่ยนเป็นระดับ: ประวัติเก่ายังอ้างถึง */
+/** ระดับที่รวมเป็น "ยาก" ใน 1.0.0: ประวัติเก่ายังอ้างถึง */
+const MERGED_ROLES: Record<string, string> = { hardest: 'ยาก', complex: 'ยาก' }
+/** role ก่อนเปลี่ยนเป็นระดับ */
 const OLD_ROLE_NAMES: Record<string, string> = {
+  ...MERGED_ROLES,
   advisor: 'วางแผน / รีวิว',
   explorer: 'ค้นหาโค้ด',
   researcher: 'ค้นคว้า',
@@ -145,27 +122,26 @@ const ROLE_BY_ID = Object.fromEntries(ROLES.map(r => [r.id, r])) as Record<RoleI
 const DEFAULT_CONFIG: Config = {
   enabled: true,
   roles: {
-    hardest: ROLE_BY_ID.hardest.defaults,
-    complex: ROLE_BY_ID.complex.defaults,
     careful: ROLE_BY_ID.careful.defaults,
     standard: ROLE_BY_ID.standard.defaults,
     light: ROLE_BY_ID.light.defaults,
   },
   maxParallel: 0,
-  saverAt: 0,
   hideBand: false,
   mode: 'normal',
-  ringColors: {},
+  quotaColors: {},
 }
 const EMPTY_USAGE: UsageSnap = { at: 0, startedAt: 0, limits: [], contextWindow: 0 }
 
 const tabAtom = atom({ plugin: 'subagent-control', key: 'tab' } as const, 'main')
-const pickerAtom = atom({ plugin: 'subagent-control', key: 'picker' } as const, '')
+const moreAtom = atom({ plugin: 'subagent-control', key: 'more' } as const, true)
+const pickerAtom = atom({ plugin: 'subagent-control', key: 'picker' } as const, '' as QuotaKey | '')
+const colorNoteAtom = atom({ plugin: 'subagent-control', key: 'colorNote' } as const, '')
+const noClientAtom = atom({ plugin: 'subagent-control', key: 'noClient' } as const, false)
 const remoteAtom = atom({ plugin: 'subagent-control', key: 'remote' } as const, { status: 'off' } as RemoteState)
-const rangeAtom = atom({ plugin: 'subagent-control', key: 'range' } as const, 'today')
 const paneOpenAtom = atom({ plugin: 'subagent-control', key: 'paneOpen' } as const, false)
 const configAtom = atom({ plugin: 'subagent-control', key: 'config' } as const, DEFAULT_CONFIG, {
-  shape: 'config-3',
+  shape: 'config-4',
 })
 const runsAtom = atom({ plugin: 'subagent-control', key: 'runs' } as const, [] as Run[], { shape: 'runs-2' })
 const modelUsageAtom = atom({ plugin: 'subagent-control', key: 'modelUsage' } as const, [] as ModelDay[], {
@@ -173,7 +149,7 @@ const modelUsageAtom = atom({ plugin: 'subagent-control', key: 'modelUsage' } as
 })
 const sessionModelsAtom = atom({ plugin: 'subagent-control', key: 'sessionModels' } as const, [] as ModelDay[])
 const noticeAtom = atom({ plugin: 'subagent-control', key: 'notice' } as const, '')
-/** เดินทุกวินาทีเมื่อมีงานที่กำลังทำ เพื่อให้แผงวาดเวลาใหม่ */
+/** เดินทุกวินาทีเมื่อมีงานที่กำลังทำ (ไม่มี = ทุกนาที) เพื่อให้แผงวาดเวลาใหม่ */
 const tickAtom = atom({ plugin: 'subagent-control', key: 'tick' } as const, 0)
 const dedupedAtom = atom({ plugin: 'subagent-control', key: 'deduped' } as const, 0)
 const usageAtom = atom({ plugin: 'subagent-control', key: 'usage' } as const, EMPTY_USAGE, {
@@ -201,32 +177,24 @@ const PARALLEL_OPTS = ['0', '1', '2', '3', '4', '6', '8'].map(v => ({
   value: v,
   label: v === '0' ? 'ไม่จำกัด' : `${v} ตัว`,
 }))
-const SAVER_OPTS = ['0', '50', '70', '80', '90'].map(v => ({
-  value: v,
-  label: v === '0' ? 'ปิด' : `≥ ${v}%`,
-}))
 const MODE_OPTS: { value: DelegationMode; label: string; hint: string }[] = [
-  { value: 'economy', label: 'ประหยัด', hint: 'แบ่งเฉพาะงานใหญ่ ใช้ระดับต่ำไว้ก่อน รีวิวเบา ๆ' },
-  { value: 'normal', label: 'ปกติ', hint: 'วางแผน แบ่งงานพร้อมกัน รีวิวงานทุกชิ้นแบบจับผิด' },
-  { value: 'max', label: 'เค้นสมอง', hint: 'แบ่งละเอียด ใช้ระดับสูงไว้ก่อน มีคนรีวิวซ้ำอิสระ' },
+  { value: 'economy', label: 'ประหยัด', hint: 'แบ่งเฉพาะงานใหญ่ ใช้ระดับต่ำไว้ก่อน' },
+  { value: 'normal', label: 'ปกติ', hint: 'วางแผน แบ่งงานพร้อมกัน รีวิวงานทุกชิ้น' },
+  { value: 'max', label: 'เค้นสมอง', hint: 'แบ่งละเอียด ใช้ระดับสูงไว้ก่อน รีวิวซ้ำอีกรอบ' },
 ]
 const modeOf = (cfg: Config): DelegationMode => (MODE_OPTS.some(o => o.value === cfg.mode) ? cfg.mode! : 'normal')
-const RING_OPTS: { key: RingKey; label: string }[] = [
-  { key: 'week', label: '7 วัน' },
+const QUOTAS: { key: QuotaKey; label: string }[] = [
   { key: 'five', label: '5 ชั่วโมง' },
+  { key: 'week', label: '7 วัน' },
   { key: 'context', label: 'Context' },
 ]
-/** สีที่เลือกไว้ถ้าเป็น #rrggbb (ค่าใน store ไปอยู่ใน svg จึงไม่รับอย่างอื่น) ไม่งั้นสีเริ่มต้น */
-function ringColor(cfg: Config, k: RingKey): string {
-  const c = cfg.ringColors?.[k]
-  return c && /^#[0-9a-f]{6}$/i.test(c) ? c : RING[k]
+/** สีที่ผู้ใช้เลือกไว้ ไม่มีหรือไม่ใช่รหัสสี = สีเริ่มต้น */
+function quotaColor(cfg: Config, k: QuotaKey): string {
+  return toHex(cfg.quotaColors?.[k]) ?? QUOTA_COLORS[k]
 }
-const RANGE_OPTS: { value: HistoryRange; label: string }[] = [
-  { value: 'session', label: 'เซสชันนี้' },
-  { value: 'today', label: 'วันนี้' },
-  { value: 'week', label: '7 วัน' },
-  { value: 'all', label: 'ทั้งหมด' },
-]
+const REMOTE_LABEL: Record<RemoteState['status'], string> = { off: 'ปิดอยู่', starting: 'กำลังเปิด', on: 'เปิดอยู่', error: 'เปิดไม่ได้' }
+/** ใกล้เต็ม = เปลี่ยนสีตัวเลข; สีหลอดคงที่ตามที่ผู้ใช้เลือก */
+const warnColor = (p: number): Color | undefined => (p < 70 ? undefined : p >= 90 ? 'error' : 'warning')
 
 // ---------- helpers ----------
 
@@ -235,6 +203,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 function roleOf(type: string): RoleId | undefined {
   if (type.startsWith(AGENT_PREFIX)) {
     const id = type.slice(AGENT_PREFIX.length)
+    if (id in MERGED_ROLES) return 'careful'
     return id in ROLE_BY_ID ? (id as RoleId) : undefined
   }
   if (type === 'Explore') return 'light'
@@ -242,11 +211,8 @@ function roleOf(type: string): RoleId | undefined {
   return type === 'general-purpose' ? 'standard' : undefined
 }
 
-/** ร่าง Claude ตามระดับที่ spawn: เฉพาะ agent ของ mod นี้, type อื่น (Explore, general-purpose ฯลฯ) = standard */
-function stageOf(type: string): Stage {
-  const id = type.startsWith(AGENT_PREFIX) ? type.slice(AGENT_PREFIX.length) : ''
-  return (STAGES as string[]).includes(id) ? (id as Stage) : 'standard'
-}
+/** ร่าง Claude ตามระดับของงาน; งานที่ไม่รู้ระดับ = ทั่วไป */
+const stageOf = (role: Run['role']): Stage => (role in MERGED_ROLES ? 'careful' : role in ROLE_BY_ID ? (role as Stage) : 'standard')
 
 // ---------- กันงานซ้ำ ----------
 
@@ -278,30 +244,19 @@ const fmtClock = (ms: number) => {
   const d = new Date(ms)
   return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 }
+/** 5:24 หรือ 1:05:24 */
 function fmtDur(ms: number): string {
-  const s = Math.round(ms / 1000)
-  if (s < 60) return `${s} วิ`
+  const s = Math.floor(ms / 1000)
   const m = Math.floor(s / 60)
-  return m < 60 ? `${m} นาที ${s % 60} วิ` : `${Math.floor(m / 60)} ชม. ${m % 60} นาที`
+  return m < 60 ? `${m}:${pad2(s % 60)}` : `${Math.floor(m / 60)}:${pad2(m % 60)}:${pad2(s % 60)}`
 }
 function bar(pct: number, width: number): string {
   const w = Math.max(4, width)
   const n = Math.max(0, Math.min(w, Math.round((pct / 100) * w)))
   return '█'.repeat(n) + '░'.repeat(w - n)
 }
-const TH_DAYS = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์']
+const TH_DAYS = ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.']
 const TH_MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.']
-const timeTh = (ms: number) => `${fmtClock(ms)} น.`
-function fmtWhen(ms: number, now: number): string {
-  const d = new Date(ms)
-  const dayKey = (x: Date) => x.toDateString()
-  const today = new Date(now)
-  const tomorrow = new Date(now + 86_400_000)
-  const date = `${d.getDate()} ${TH_MONTHS[d.getMonth()]}`
-  if (dayKey(d) === dayKey(today)) return `วันนี้ (${TH_DAYS[d.getDay()]} ${date}) ${timeTh(ms)}`
-  if (dayKey(d) === dayKey(tomorrow)) return `พรุ่งนี้ (${TH_DAYS[d.getDay()]} ${date}) ${timeTh(ms)}`
-  return `${TH_DAYS[d.getDay()]} ${date} ${timeTh(ms)}`
-}
 function fmtLeft(ms: number): string {
   const m = Math.max(0, Math.round(ms / 60_000))
   if (m < 60) return `อีก ${m} นาที`
@@ -309,13 +264,14 @@ function fmtLeft(ms: number): string {
   if (h < 24) return `อีก ${h} ชม. ${m % 60} นาที`
   return `อีก ${Math.floor(h / 24)} วัน ${h % 24} ชม.`
 }
-/** [เวลารีเซ็ต, เวลาคงเหลือ] — แสดงคนละแถว */
-function fmtReset(s: string | undefined, now: number, timeOnly = false): [string, string] {
-  if (!s) return ['', '']
+/** "รีเซ็ตในอีก 1 วัน 18 ชม. (พฤ. 09:00 น.)"; ไกลเกินสัปดาห์บอกเป็นวันที่ เพราะชื่อวันอย่างเดียวกำกวม */
+function fmtReset(s: string | undefined, now: number, withDay: boolean): string {
+  if (!s) return ''
   const t = Date.parse(s)
-  if (Number.isNaN(t)) return [`รีเซ็ต ${s}`, '']
-  // ราย 5 ชม. รีเซ็ตภายในไม่กี่ชั่วโมงอยู่แล้ว ไม่ต้องบอกวัน
-  return [`รีเซ็ต ${timeOnly ? timeTh(t) : fmtWhen(t, now)}`, fmtLeft(t - now)]
+  if (Number.isNaN(t)) return `รีเซ็ต ${s}`
+  const d = new Date(t)
+  const day = t - now < 7 * DAY_MS ? TH_DAYS[d.getDay()] : `${d.getDate()} ${TH_MONTHS[d.getMonth()]}`
+  return `รีเซ็ตใน${fmtLeft(t - now)}${withDay ? ` (${day} ${fmtClock(t)} น.)` : ''}`
 }
 const LIMIT_LABEL: Record<string, string> = {
   five_hour: '5 ชั่วโมง',
@@ -375,17 +331,12 @@ function addModelUsage(list: ModelDay[], at: number, u: TurnUsage): ModelDay[] {
   return [...list, add({ at, model, ...NO_TOKENS, turns: 0 })]
 }
 /** token แยกตาม model: thread หลัก (days) + sub-agents (runs) เรียงมากไปน้อย */
-function tokensByModel(days: ModelDay[], runs: Run[]): [string, { main: number; sub: number }][] {
-  const byModel = new Map<string, { main: number; sub: number }>()
-  const slot = (m: string) => {
-    const k = modelName(m)
-    const g = byModel.get(k) ?? { main: 0, sub: 0 }
-    byModel.set(k, g)
-    return g
-  }
-  for (const d of days) slot(d.model).main += sumTok(d)
-  for (const r of runs) slot(r.model).sub += totalTok(r)
-  return [...byModel.entries()].sort((x, y) => y[1].main + y[1].sub - (x[1].main + x[1].sub))
+function tokensByModel(days: ModelDay[], runs: Run[]): [string, number][] {
+  const byModel = new Map<string, number>()
+  const add = (model: string, n: number) => byModel.set(modelName(model), (byModel.get(modelName(model)) ?? 0) + n)
+  for (const d of days) add(d.model, sumTok(d))
+  for (const r of runs) add(r.model, totalTok(r))
+  return [...byModel.entries()].sort((x, y) => y[1] - x[1])
 }
 /** เวลาที่รอบปัจจุบันเริ่ม: งานที่ถูกเรียกให้ทำต่อนับจากตอนทำต่อ */
 const roundStart = (r: Run) => r.resumedAt ?? r.startedAt
@@ -423,8 +374,18 @@ type ConfigPatch = Partial<Omit<Config, 'roles'>> & { roles?: Partial<Record<Rol
 function parseConfig(v: unknown): Config {
   if (!isObj(v)) return DEFAULT_CONFIG
   const c = v as Partial<Config>
-  const { bandHidden: _old, ...rest } = c as Partial<Config> & { bandHidden?: unknown }
-  return { ...DEFAULT_CONFIG, ...rest, roles: { ...DEFAULT_CONFIG.roles, ...c.roles } }
+  // เก็บเฉพาะช่องที่ยังมีอยู่: ค่าที่เลิกใช้ (ระดับเดิม, saverAt, การปิดรายระดับ) ต้องไม่ค้างไปมีผลโดยผู้ใช้มองไม่เห็น
+  const roles = { ...DEFAULT_CONFIG.roles }
+  for (const { id } of ROLES) roles[id] = { ...roles[id], ...c.roles?.[id], enabled: true }
+  return {
+    enabled: c.enabled ?? DEFAULT_CONFIG.enabled,
+    roles,
+    maxParallel: c.maxParallel ?? DEFAULT_CONFIG.maxParallel,
+    hideBand: c.hideBand ?? DEFAULT_CONFIG.hideBand,
+    mode: c.mode ?? DEFAULT_CONFIG.mode,
+    // ringColors = สีวงแหวนที่ผู้ใช้เลือกไว้ใน 0.x ของโควตาเดียวกัน
+    quotaColors: c.quotaColors ?? (c as { ringColors?: Config['quotaColors'] }).ringColors ?? DEFAULT_CONFIG.quotaColors,
+  }
 }
 function patchConfig(c: Config, { roles = {}, ...top }: ConfigPatch): Config {
   const next = { ...c, ...top, roles: { ...c.roles } }
@@ -434,7 +395,12 @@ function patchConfig(c: Config, { roles = {}, ...top }: ConfigPatch): Config {
 /** รับเฉพาะค่าที่เปลี่ยน ค่าที่ session อื่นตั้งไว้จึงไม่ถูกทับ */
 async function setConfig($: EngineInterface, patch: ConfigPatch) {
   const v = await update($, configAtom, c => patchConfig(c, patch))
-  await mutateStore($, 'config-2', s => patchConfig(parseConfig(s), patch))
+  // เก็บช่องที่ไม่รู้จักไว้ตามเดิม: session ที่ยังใช้รุ่น 0.x อ่านไฟล์เดียวกัน
+  await mutateStore($, 'config-2', s => {
+    const old = isObj(s) ? (s as Partial<Config>) : {}
+    const next = patchConfig(parseConfig(s), patch)
+    return { ...old, ...next, roles: { ...old.roles, ...next.roles } }
+  })
   // คำอธิบาย Agent tool เปลี่ยนตามสวิตช์ (มีผลใน thread ใหม่ ส่วน thread นี้ agent.spawn ยังบล็อก/ปล่อยตามจริง)
   try {
     $.ui.invalidate('tool.describe')
@@ -442,6 +408,10 @@ async function setConfig($: EngineInterface, patch: ConfigPatch) {
     // engine ที่ไม่รองรับ: คำอธิบายใหม่มีผลใน session ถัดไป
   }
   return v
+}
+async function setColor($: EngineInterface, k: QuotaKey, color: string) {
+  await update($, colorNoteAtom, () => '')
+  await setConfig($, { quotaColors: { ...(await read($, configAtom)).quotaColors, [k]: color } })
 }
 async function setRole($: EngineInterface, id: RoleId, patch: Partial<RoleRule>) {
   const v = await setConfig($, { roles: { [id]: patch } })
@@ -460,16 +430,25 @@ function upsertRun(list: Run[], run: Run): Run[] {
   const has = list.some(r => r.agentId === run.agentId)
   return (has ? list.map(r => (r.agentId === run.agentId ? run : r)) : [...list, run]).slice(-MAX_RUNS)
 }
-async function clearRuns($: EngineInterface) {
-  await update($, runsAtom, () => [])
-  await $.store.set('runs-2', [])
-}
-
 async function recordMainUsage($: EngineInterface, now: number, u: TurnUsage) {
   const add = (l: ModelDay[]) => addModelUsage(l, startOfDay(now), u).slice(-MAX_MODEL_DAYS)
   await update($, modelUsageAtom, add)
   await update($, sessionModelsAtom, l => addModelUsage(l, 0, u))
   await mutateStore($, 'model-usage-1', s => add(listOf<ModelDay>(s)))
+}
+
+/** ดึงยอดที่ session อื่นเขียนไว้หลัง session นี้เริ่ม; งานของ session นี้ใช้ของตัวเอง เพราะมี token ที่ยังไม่ลง store */
+async function pullStore($: EngineInterface) {
+  const sessionId = await $.session.id()
+  const days = await $.store.get('model-usage-1')
+  if (Array.isArray(days)) await update($, modelUsageAtom, () => days as ModelDay[])
+  const stored = listOf<Run>(await $.store.get('runs-2'))
+  await update($, runsAtom, list => {
+    const mine = list.filter(r => r.sessionId === sessionId || r.status === 'running')
+    const ids = new Set(mine.map(r => r.agentId))
+    const others = stored.filter(r => !ids.has(r.agentId)).map(r => (r.status === 'running' ? { ...r, status: 'unknown' as const } : r))
+    return [...others, ...mine].sort((a, b) => a.startedAt - b.startedAt).slice(-MAX_RUNS)
+  })
 }
 
 /** ลงทะเบียน role เป็น agent type ให้ Claude เลือกใช้ได้ (model + effort ตามที่ตั้ง) */
@@ -491,7 +470,7 @@ const MODE_POLICY: Record<DelegationMode, string[]> = {
     'Delegation mode: economy (the user wants to save usage):',
     '- Delegate only steps big enough to be worth a brief; do small steps yourself. Prefer one agent over several.',
     '- Give each a self-contained brief: what to do, where (files, docs), constraints, the definition of done, and how to verify it.',
-    '- Pick the cheapest tier that can do the task; when unsure between two, take the lower one. Never use hardest unless the user asks for it.',
+    '- Pick the cheapest tier that can do the task; when unsure between two, take the lower one.',
     '- Review lightly: read the report and the diff, and re-run the verification only if the report is vague. Do not spawn another agent to re-check the work.',
     '- Accept the work, or return it once with a precise list of defects. After one return round, re-plan or ask the user.',
     '- Never delegate final judgment or design decisions: workers report, you decide.',
@@ -499,8 +478,8 @@ const MODE_POLICY: Record<DelegationMode, string[]> = {
   normal: [
     'Delegation mode: normal:',
     '- Plan first: split the request into tasks, each with a self-contained brief: what to do, where (files, docs), constraints, the definition of done, and how to verify it.',
-    '- Pick the cheapest tier that gets the task right the first time; when unsure between two, take the higher one. hardest is a reserve: use it only when a task clearly qualifies.',
-    '- complex is for insight, careful for thoroughness. A task that needs both is split: complex investigates and writes the brief, careful implements it.',
+    '- Pick the cheapest tier that gets the task right the first time; when unsure between two, take the higher one.',
+    '- When the approach is not known yet, split the task: one careful agent investigates and writes the brief, then a separate agent implements it.',
     '- Run independent tasks in parallel in one message; chain dependent ones, passing each result into the next brief.',
     '- Do not implement in parallel with your workers: while they run, wait for them or prepare the next briefs.',
     '- Review every worker report adversarially, as a claim and not a fact: read the actual diff or output, check it against the brief, and re-run the verification when that is cheap. Do not spawn another agent just to re-check the same work.',
@@ -510,8 +489,8 @@ const MODE_POLICY: Record<DelegationMode, string[]> = {
   max: [
     'Delegation mode: max (the user wants the most thorough result):',
     '- Plan first and split the work finely: one clear goal per task, each with a self-contained brief: what to do, where (files, docs), constraints, the definition of done, and how to verify it.',
-    '- When unsure between two tiers, take one tier higher. hardest is for tasks that clearly need it or that a lower tier failed.',
-    '- complex is for insight, careful for thoroughness. A task that needs both is split: complex investigates and writes the brief, careful implements it.',
+    '- When unsure between two tiers, take one tier higher.',
+    '- When the approach is not known yet, split the task: one careful agent investigates and writes the brief, then a separate agent implements it.',
     '- Run independent tasks in parallel in one message; chain dependent ones. Do not implement in parallel with your workers.',
     '- Review every worker report adversarially yourself: read the actual diff or output, check it against the brief, and always re-run the verification yourself.',
     '- For every non-trivial change, also start one independent careful-tier review of the result: a fresh agent given the code and the brief, not your conclusion. This is the one extra review; do not re-dispatch it for the same code.',
@@ -523,9 +502,7 @@ const MODE_POLICY: Record<DelegationMode, string[]> = {
 /** คำสั่งใน system prompt ตอนเปิด sub-agents (ว่าง = ไม่ใส่) */
 function delegationPolicy(cfg: Config): string {
   if (!cfg.enabled) return ''
-  const on = ROLES.filter(r => cfg.roles[r.id]?.enabled !== false)
-  if (on.length === 0) return ''
-  const lines = on.map(r => `- \`${AGENT_PREFIX}${r.id}\` — ${r.when}.`)
+  const lines = ROLES.map(r => `- \`${AGENT_PREFIX}${r.id}\` — ${r.when}.`)
   return [
     '# Sub-agents (turned on by the user)',
     'The user switched on the Sub-agents panel: they want work delegated to sub-agents rather than done entirely in this thread. This takes precedence over any general advice to avoid spawning agents or to do small searches yourself.',
@@ -547,7 +524,7 @@ function delegationPolicy(cfg: Config): string {
     '- Review each piece once. Re-review only what changed after the review, and say what changed in the brief; never re-dispatch the same review batch.',
     '- Give each a self-contained brief (goal, files, what is already known, what to report back), since it does not see this conversation.',
     '- Check what a sub-agent reports yourself before you tell the user it is done.',
-    '- If a spawn is denied because the user capped how many run at once or turned a tier off, do that step yourself. If it is denied as a duplicate, do not do that work yourself either; wait for or reuse the other agent\'s result.',
+    '- If a spawn is denied because the user capped how many run at once, do that step yourself. If it is denied as a duplicate, do not do that work yourself either; wait for or reuse the other agent\'s result.',
     '- When the user asks whether sub-agents are being used, answer from the Agent calls you actually made.',
   ].join('\n')
 }
@@ -578,6 +555,12 @@ async function openPane($: EngineInterface) {
   const res = await $.ui.open({ id: PANE, title: TITLE })
   await update($, paneOpenAtom, () => true)
   return res
+}
+/** ถามแอปตรง ๆ: แอปถอดแผงออกเองได้โดยไม่มี ui.close มาถึง mod ค่าที่จำไว้จึงค้างเป็น "เปิด" */
+async function isPaneOpen($: EngineInterface) {
+  const isKept = await read($, paneOpenAtom)
+  const panes = await $.ui.panes().catch(() => undefined)
+  return panes ? panes.some(p => p.id === PANE) : isKept
 }
 async function closePane($: EngineInterface) {
   await $.ui.close({ id: PANE })
@@ -675,7 +658,7 @@ let paneDraws = 0
  * ระหว่างสลับ แผงเก่าหดตอนปุ่มที่กดยังถือ focus แล้ว scroll กระโดด; src ไม่ซ้ำ = ไม่ย้าย
  */
 function widgets(els: Elements[keyof Elements], surface: string, draw?: number) {
-  const { Box, Button } = els
+  const { Box, Text, Button } = els
   // terminal มี Svg ในตารางแต่วาดเป็นกล่องว่าง
   const Svg = surface !== 'terminal' && 'Svg' in els ? els.Svg : undefined
   const svg = (source: string, alt: string, width?: number, height?: number) =>
@@ -695,6 +678,16 @@ function widgets(els: Elements[keyof Elements], surface: string, draw?: number) 
       return false
     }
   })()
+  // รุ่นที่ไม่รู้จักขนาดตัวอักษร ระยะแบบชื่อ หรือความสูงเป็นเศษ จะทิ้งทั้งแผงเช่นกัน: ใช้ขนาดปกติและไม่มีเส้นคั่น
+  const canSize = (() => {
+    try {
+      return Boolean(<Text size="caption">-</Text>) && Boolean(<Box height={0.05} minWidth={6} gap="xs" paddingY="xs" />)
+    } catch {
+      return false
+    }
+  })()
+  const small = canSize ? { size: 'footnote' as const } : {}
+  const tiny = canSize ? { size: 'caption' as const } : {}
   // แอปตัดกรอบปุ่มให้เฉพาะปุ่ม plain ที่ข้างในเป็น Box (card); ใช้ได้เมื่อ canIcon เท่านั้น
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const bareBtn = (key: string, label: string, onPress: () => Promise<unknown>, children: any) => (
@@ -704,22 +697,22 @@ function widgets(els: Elements[keyof Elements], surface: string, draw?: number) 
   )
   const iconBtn = (key: string, label: string, icon: string, onPress: () => Promise<unknown>) =>
     canIcon ? (
-      bareBtn(key, label, onPress, svg(icon, label, 22, 22))
+      bareBtn(key, label, onPress, svg(icon, label, 20, 20))
     ) : (
       <Button key={key} variant="secondary" onPress={onPress}>
         {label}
       </Button>
     )
   /** label = สิ่งที่จะเกิดเมื่อกด ใช้เป็นชื่อปุ่มและเป็นข้อความเมื่อวาดสวิตช์ไม่ได้ */
-  const switchBtn = (key: string, status: RemoteState['status'], label: string, onPress: () => Promise<unknown>) =>
+  const switchBtn = (key: string, isOn: boolean, label: string, onPress: () => Promise<unknown>) =>
     canIcon ? (
-      bareBtn(key, label, onPress, svg(switchSvg(status), '', 40, 24))
+      bareBtn(key, label, onPress, svg(switchSvg(isOn), '', 34, 20))
     ) : (
-      <Button key={key} variant={status === 'off' ? 'primary' : 'secondary'} dimColor={status === 'on'} onPress={onPress}>
+      <Button key={key} variant={isOn ? 'secondary' : 'primary'} dimColor={isOn} onPress={onPress}>
         {label}
       </Button>
     )
-  return { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn }
+  return { Svg, svg, canIcon, canSize, small, tiny, bareBtn, iconBtn, switchBtn }
 }
 
 export const register: Register = on => {
@@ -758,7 +751,8 @@ export const register: Register = on => {
         const at = await $.clock.now()
         // กำลังเลื่อนแผงอยู่: รอก่อน วาดใหม่ตอนนี้หน้าจะเด้ง
         if (at - scrolledAt < 1000) return
-        if ((await read($, runsAtom)).some(r => isLive(r, at))) await update($, tickAtom, () => at)
+        // ไม่มีงานก็ขยับนาทีละครั้ง: เวลาถึงรีเซ็ตและยอดวันนี้จะได้ไม่ค้าง
+        if ((await read($, runsAtom)).some(r => isLive(r, at)) || at - (await read($, tickAtom)) >= 60_000) await update($, tickAtom, () => at)
       })()
     })
     $.clock.every(5000, () => {
@@ -818,7 +812,7 @@ export const register: Register = on => {
       await setConfig($, { mode: opt.value })
       return { text: `โหมดแบ่งงาน: ${opt.label} (มีผลกับคำอธิบาย Agent tool ตั้งแต่ข้อความถัดไป)` }
     }
-    if (await read($, paneOpenAtom)) {
+    if (await isPaneOpen($)) {
       await closePane($)
       return { text: 'ปิดแผง sub-agents แล้ว' }
     }
@@ -839,6 +833,21 @@ export const register: Register = on => {
   // ปิดแผงจากปุ่มปิดของแอป ก็ให้สถานะตรงกัน
   on('ui.close', { id: PANE }, async ($, e, next) => {
     await update($, paneOpenAtom, () => false)
+    return next(e)
+  })
+
+  // แถบเลื่อนโหมดและสี (hooks/slider.tsx, hooks/color.tsx) ส่งค่าที่ผู้ใช้เลือกมาทางนี้
+  on('ui.message', { requestId: PANE }, async ($, e, next) => {
+    const data = isObj(e.data) ? (e.data as { mode?: unknown; color?: unknown }) : {}
+    const mode = e.element === 'modeSlider' ? MODE_OPTS[Number(data.mode)] : undefined
+    if (mode) await setConfig($, { mode: mode.value })
+    const color = e.element === 'colorSliders' ? toHex(data.color) : undefined
+    const k = await read($, pickerAtom)
+    if (color && k) await setColor($, k, color)
+    return next(e)
+  })
+  on('ui.fault', { requestId: PANE }, async ($, e, next) => {
+    await update($, noClientAtom, () => true)
     return next(e)
   })
 
@@ -873,12 +882,12 @@ export const register: Register = on => {
     return (await read($, configAtom)).enabled ? { ...res, description: `${res.description}\n\n${SKILL_POLICY}` } : res
   })
 
-  // ซ่อน role ที่ปิดอยู่ (หรือทั้งหมดเมื่อปิดสวิตช์หลัก) จากรายการที่ Claude เห็น
+  // ปิดสวิตช์หลัก = ซ่อนทุกระดับจากรายการที่ Claude เห็น
+  // ระดับที่เลิกใช้แล้วยังลงทะเบียนค้างอยู่ใน session ที่โหลด mod ใหม่กลางทาง: ซ่อนด้วย
   on('agent.offer', async ($, e, next) => {
     if (!e.agent.startsWith(AGENT_PREFIX)) return next(e)
     const cfg = await read($, configAtom)
-    const id = e.agent.slice(AGENT_PREFIX.length) as RoleId
-    if (!cfg.enabled || cfg.roles[id]?.enabled === false) return { isOffered: false }
+    if (!cfg.enabled || !(e.agent.slice(AGENT_PREFIX.length) in ROLE_BY_ID)) return { isOffered: false }
     return next(e)
   })
 
@@ -910,20 +919,11 @@ export const register: Register = on => {
     const deny = async (reason: string) => ({ deny: reason })
 
     if (!cfg.enabled) return deny('ผู้ใช้ปิด sub-agents ไว้ ให้ทำงานนี้เองใน thread หลัก')
-    if (role && rule && !rule.enabled && e.subagentType.startsWith(AGENT_PREFIX)) {
-      return deny(`ผู้ใช้ปิดระดับ ${ROLE_BY_ID[role].name} ไว้ ให้ทำงานนี้เองหรือใช้ระดับอื่น`)
-    }
     const key = taskKey(e.description, e.prompt)
     // agent ลูกที่ sub-agent แตกเอง: ไม่เทียบ (ปัญหางานซ้ำเกิดที่ thread หลัก และลูกส่งข้อความหา agent สายอื่นไม่ได้)
     const guard = !e.fork && e.parentAgentId === undefined
     let model = e.model
-    if (!e.fork && rule && rule.enabled) {
-      model = rule.model === 'inherit' ? e.parentModel : rule.model
-      if (cfg.saverAt > 0) {
-        const five = freshLimits((await read($, usageAtom)).limits, now).find(l => l.kind === 'five_hour')
-        if (five && five.percent >= cfg.saverAt) model = 'claude-haiku-5-5'
-      }
-    }
+    if (!e.fork && rule) model = rule.model === 'inherit' ? e.parentModel : rule.model
 
     const agents = guard ? await liveAgents($, await read($, runsAtom), now) : []
     const runs = await read($, runsAtom)
@@ -1036,76 +1036,67 @@ export const register: Register = on => {
     if (cfg.hideBand) return next(e)
     const els = $.ui.resolve(e)
     const { Box, Text, Button, Link } = els
-    const { Svg, svg, canIcon, bareBtn } = widgets(els, e.surface)
+    const { svg, small, canIcon, canSize, bareBtn } = widgets(els, e.surface)
     const remote = await read($, remoteAtom)
     const remoteOn = remote.status === 'on' || remote.status === 'starting'
+    // ชื่อปุ่มบอกสิ่งที่จะเกิดเมื่อกด, รูป (หรือข้อความเมื่อวาดรูปไม่ได้) บอกสถานะ
     const remoteLabel = remoteOn ? 'ปิด Remote control' : 'เปิด Remote control'
     const toggleRemote = () => (remoteOn ? stopRemote($) : startRemote($))
-    const remoteBtn = canIcon ? (
-      bareBtn('remote', remoteLabel, toggleRemote, svg(remoteSvg(remote.status), remoteLabel, 22, 22))
-    ) : (
-      <Button key="remote" variant="secondary" onPress={toggleRemote}>
-        {remoteLabel}
-      </Button>
-    )
     const remoteNote =
       remote.status === 'error' ? `Remote control เปิดไม่ได้: ${remote.detail}` : remote.isApp && remote.detail ? `Remote control ปิดไม่ได้: ${remote.detail}` : ''
-    const usage = await read($, usageAtom)
-    const paneOpen = await read($, paneOpenAtom)
-    const five = freshLimits(usage.limits, await $.clock.now()).find(l => l.kind === 'five_hour')
-    const sessionId = await $.session.id()
-    const runs = (await read($, runsAtom)).filter(r => r.sessionId === sessionId)
-    const models = tokensByModel(await read($, sessionModelsAtom), runs)
-      .map(([name, g]) => ({ name, value: g.main + g.sub, color: modelLook(name).grad[0] as Color }))
-      .filter(m => m.value > 0)
-    const label = (m: { name: string; value: number }) => `${m.name} ${fmtTok(m.value)}`
-    const cells = splitWidth(models.map(m => m.value), e.props.bodyColumns, 1)
-    const modelBar = models.length > 0 && (
-      <Box flexDirection="column" gap={Svg ? 1 : 0}>
-        {Svg ? (
-          svg(stackSvg(models), models.map(label).join(', '), undefined, STACK_H)
-        ) : (
-          <Box flexDirection="row">
-            {models.map((m, i) => (
-              <Text key={`cell:${m.name}`} color={m.color}>
-                {'█'.repeat(cells[i]!)}
-              </Text>
-            ))}
-          </Box>
-        )}
-        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-          <Text dimColor>session นี้ {fmtTok(models.reduce((n, m) => n + m.value, 0))} tokens</Text>
-          {models.map(m => (
-            <Text key={`model:${m.name}`}>
-              <Text color={m.color}>● </Text>
-              {label(m)}
-            </Text>
-          ))}
-        </Box>
-      </Box>
+    const now = await $.clock.now()
+    const live = (await read($, runsAtom)).filter(r => isLive(r, now)).length
+    const state = !cfg.enabled ? 'sub-agents ปิดอยู่' : live > 0 ? `กำลังทำ ${live} งาน` : 'ไม่มีงานที่กำลังทำ'
+    const isOpen = await isPaneOpen($)
+    // มิเตอร์และปุ่มนูนวาดได้เฉพาะแอป desktop; ที่อื่นเป็นข้อความ
+    const isDesktop = e.surface === 'desktop' && canIcon && canSize
+    const status = (
+      <Text {...small} wrap="truncate-end">
+        {state}
+      </Text>
     )
+    const link = remote.url ? <Link href={remote.url} label="ลิงก์ Remote" /> : null
+    const note = remoteNote ? <Text color="error">{remoteNote}</Text> : null
+    if (isDesktop)
+      return (
+        <Box flexDirection="column" gap="xs">
+          <Box flexDirection="row" alignItems="center" gap="xs">
+            {svg(meterSvg(live > 0), '', 22, 18)}
+            <Box flexGrow={1} flexShrink={1} minWidth={0}>
+              {status}
+            </Box>
+            <Box flexShrink={0}>{bareBtn('remote', remoteLabel, toggleRemote, svg(remoteSvg(remote.status), remoteLabel, 20, 20))}</Box>
+            {/* แผงเปิดอยู่ = ไม่ต้องมีปุ่ม (ปิดได้จากปุ่มปิดของแผงเอง) */}
+            {isOpen ? null : (
+              <Box flexShrink={0}>{bareBtn('band:pane', 'แสดงแผง', () => openPane($), svg(paneKeySvg('แสดงแผง'), 'แสดงแผง', PANE_KEY_W, 22))}</Box>
+            )}
+          </Box>
+          {link}
+          {note}
+        </Box>
+      )
     return (
-      <Box flexDirection="column" gap={Svg ? 1 : 0}>
+      <Box flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
-          <Text>
-            <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>
-            <Text bold>sub-agents</Text>
-            <Text dimColor> · {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>
-            {five ? <Text dimColor> · usage 5 ชม. {Math.round(five.percent)}%</Text> : null}
-          </Text>
+          <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
+            <Text color={live > 0 ? 'claude' : 'inactive'}>●</Text>
+            {status}
+          </Box>
           <Box flexDirection="row" alignItems="center" gap={1}>
-            {remote.url ? <Link href={remote.url} label="ลิงก์ Remote" /> : null}
-            {remoteBtn}
-            {/* แผงเปิดอยู่ = ไม่ต้องมีปุ่ม (ปิดได้จากปุ่มปิดของแผงเอง); ปิดอยู่ถึงแสดงปุ่มเปิด */}
-            {!paneOpen && (
-              <Button key="band:pane" variant="primary" onPress={() => openPane($)}>
-                แสดงแผง
+            {link}
+            <Button key="remote" plain label={remoteLabel} onPress={toggleRemote}>
+              <Text dimColor>Remote {REMOTE_LABEL[remote.status]}</Text>
+            </Button>
+            {isOpen ? null : (
+              <Button key="band:pane" plain label="แสดงแผง" onPress={() => openPane($)}>
+                <Text bold {...small}>
+                  แสดงแผง
+                </Text>
               </Button>
             )}
           </Box>
         </Box>
-        {remoteNote ? <Text color="error">{remoteNote}</Text> : null}
-        {modelBar}
+        {note}
       </Box>
     )
   })
@@ -1114,564 +1105,443 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
-    const { Box, Text, Button, Select, Link } = els
+    const { Box, Text, Button, Select, Input } = els
+    const picker = await read($, pickerAtom)
+    const colorNote = await read($, colorNoteAtom)
+    const noClient = await read($, noClientAtom)
     const tab = await read($, tabAtom)
+    const more = await read($, moreAtom)
     const cfg = await read($, configAtom)
     const runs = await read($, runsAtom)
     const usage = await read($, usageAtom)
-    const picker = await read($, pickerAtom)
-    const range = await read($, rangeAtom)
     const notice = await read($, noticeAtom)
     const deduped = await read($, dedupedAtom)
     const storedDays = await read($, modelUsageAtom)
     const sessionDays = await read($, sessionModelsAtom)
-    const mainDays = range === 'session' ? sessionDays : storedDays
     const tick = await read($, tickAtom)
     const sessionId = await $.session.id()
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
-    const key = JSON.stringify([e.surface, cols, tab, cfg, runs, usage, picker, range, notice, deduped, storedDays, sessionDays, tick, sessionId])
+    const key = JSON.stringify([e.surface, cols, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, deduped, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
-    const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn } = widgets(els, e.surface, ++paneDraws)
-    // ธีมมืดแบบการ์ด (แบบที่ 3) วาดบนพื้นที่มี Svg; terminal คงหน้าตาเดิม
+    const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn, small, tiny, canSize } = widgets(els, e.surface, ++paneDraws)
+    // rich = วาดรูปได้; terminal ใช้ตัวอักษรแทน
     const rich = Svg !== undefined
+    // Client = ชิ้นที่รับการชี้และลากเมาส์เองได้ มีเฉพาะแอป desktop
+    const Client = e.surface === 'desktop' && canIcon && canSize && !noClient && 'Client' in els ? els.Client : undefined
     const now = await $.clock.now()
-    const barW = Math.max(8, Math.min(20, cols - 26))
-    const live = runs.filter(r => isLive(r, now))
+    const dim = { dimColor: true as const }
+    const xs = rich && canSize ? 'xs' : 0
 
-    // ข้อความรอง: rich ใช้สีเทาฟ้า, terminal ใช้ dim แบบเดิม
-    const dimP = { dimColor: true as const }
+    // ----- ชิ้นส่วนที่ใช้ทั้งสองหน้า -----
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const card = (key: string, children: any, marginTop = 1) =>
-      rich ? (
-        <Box
-          key={key}
-          flexDirection="column"
-          borderStyle="round"
-          paddingX={2}
-          paddingY={1}
-          gap={1}
-          marginTop={marginTop}
-        >
-          {children}
-        </Box>
-      ) : (
-        <Box key={key} flexDirection="column">
-          {children}
-        </Box>
-      )
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const heading = (title: string, hint?: string, icon?: string, right?: any) => (
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap" marginTop={rich ? 0 : 2}>
-        <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-          <Box flexDirection="row" alignItems="center" gap={1}>
-            {icon && svg(icon, title, 18, 18)}
-            <Text bold>
-              {title}
-            </Text>
-          </Box>
-          {hint && <Text {...dimP}>{hint}</Text>}
-        </Box>
-        {right ? <Box flexShrink={0}>{right}</Box> : null}
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    const heading = (title: string, right?: string) => (
+      <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+        <Text bold {...small}>
+          {title}
+        </Text>
+        {right ? (
+          <Text {...dim} {...tiny}>
+            {right}
+          </Text>
+        ) : null}
       </Box>
     )
-
-    // แถวฟอร์ม: ป้าย (+คำอธิบาย) ชิดซ้าย ตัวควบคุมชิดขวา แยกกันชัด; แผงแคบตัวควบคุมลงบรรทัดใหม่
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const field = (key: string, label: any, control: any, hint?: string) => (
-      <Box key={key} flexDirection="row" justifyContent="space-between" alignItems="center" gap={1} flexWrap="wrap">
+    /** เส้นคั่นบาง ๆ สีตามธีม; ที่วาดไม่ได้ไม่มีเส้น */
+    const divider = (k: string) => (rich && canSize ? <Box key={k} height={0.05} backgroundColor="promptBorder" /> : null)
+    const rows = (id: string, list: any[]) => (
+      <Box flexDirection="column">{list.flatMap((row, i) => [divider(`line:${id}:${i}`), row])}</Box>
+    )
+    /** แถวตั้งค่า: ชื่อ+คำอธิบายชิดซ้าย ตัวควบคุมชิดขวา; แผงแคบตัวควบคุมลงบรรทัดใหม่ */
+    const field = (k: string, label: string, hint: string, control: any) => (
+      <Box
+        key={k}
+        flexDirection="row"
+        justifyContent="space-between"
+        alignItems="center"
+        gap={1}
+        paddingY={xs}
+        flexWrap={cols < 40 ? 'wrap' : 'nowrap'}
+      >
         <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-          {typeof label === 'string' ? <Text>{label}</Text> : label}
-          {hint ? <Text {...dimP}>{hint}</Text> : null}
+          <Text {...small}>{label}</Text>
+          <Text {...dim} {...tiny}>
+            {hint}
+          </Text>
         </Box>
-        <Box flexDirection="row" gap={1} flexShrink={0} justifyContent="flex-end">
+        <Box flexDirection="row" alignItems="center" gap={xs || 1} flexShrink={0}>
           {control}
         </Box>
       </Box>
     )
-
-    // แถวมาตรวัด: ป้ายอยู่คอลัมน์ซ้ายกว้างคงที่ แถบกับคำอธิบายอยู่คอลัมน์ขวา จึงตรงกันเสมอ
-    const LABEL_W = 16
-    const meter = (
-      key: string,
-      label: string,
-      pct: number,
-      value: string,
-      color: Color,
-      sub?: string,
-      extra?: string,
-      icon?: string,
-      grad?: [string, string],
-    ) =>
-      rich ? (
-        <Box key={key} flexDirection="column">
-          <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-            <Box flexDirection="row" alignItems="center" gap={1} flexShrink={1}>
-              {icon && svg(icon, label, 18, 18)}
-              <Text>{label}</Text>
-            </Box>
-            <Text bold>
+    /* eslint-enable @typescript-eslint/no-explicit-any */
+    const LABEL_W = 11
+    /** ชื่อ | หลอด | ค่า แล้วคำอธิบายใต้หลอด; ชื่อกว้างคงที่ หลอดทุกแถวจึงตรงกัน */
+    const meter = (k: string, label: string, pct: number, color: string, value: string, sub = '', barH = 8, warn?: Color) => (
+      <Box key={k} flexDirection="column">
+        <Box flexDirection="row" alignItems="center" gap={2}>
+          <Box width={LABEL_W} flexShrink={0}>
+            <Text {...dim} {...small}>
+              {label}
+            </Text>
+          </Box>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+            {svg(barSvg(pct, color, barH), `${label} ${value}`, undefined, barH) ?? (
+              <Text color={color as Color}>{bar(pct, Math.min(20, cols - LABEL_W - 18))}</Text>
+            )}
+          </Box>
+          <Box {...(canSize ? { minWidth: 5 } : {})} flexShrink={0} justifyContent="flex-end">
+            <Text color={warn} {...small}>
               {value}
             </Text>
           </Box>
-          {svg(barSvg(pct, 400, grad ?? [DARK.orange, DARK.claude]), `${label} ${value}`, undefined, BAR_H)}
-          {sub ? <Text {...dimP}>{sub}</Text> : null}
-          {extra ? <Text {...dimP}>{extra}</Text> : null}
         </Box>
-      ) : (
-      <Box key={key} flexDirection="row">
-        <Box width={LABEL_W} flexShrink={0} flexDirection="row" alignItems="center" gap={1}>
-          {icon && svg(icon, label, 18, 18)}
-          <Text>{label}</Text>
-        </Box>
-        <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-          <Text color={color}>{bar(pct, barW)}</Text>
-          <Text>
-            <Text bold>{value}</Text>
-            {sub ? <Text {...dimP}> · {sub}</Text> : null}
-          </Text>
-          {extra ? <Text {...dimP}>{extra}</Text> : null}
-        </Box>
-      </Box>
-      )
-
-    const statusLine = canIcon ? (
-      <Text>
-        <Text bold>sub-agents</Text>
-        <Text {...dimP}> v{VERSION}</Text>
-      </Text>
-    ) : (
-      <Text>
-        <Text color={cfg.enabled ? (rich ? DARK.green : 'success') : 'inactive'}>{cfg.enabled ? '●' : '○'}</Text>
-        <Text bold> {cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}</Text>
-        <Text {...dimP}>  v{VERSION}</Text>
-      </Text>
-    )
-
-    // ส่วนหัว: ชื่อ + สวิตช์ + ปุ่มตั้งค่า (icon)
-    const status = (
-      <Box flexDirection="column">
-        <Box flexDirection="row" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={1}>
-          {statusLine}
-          <Box flexDirection="row" alignItems="center" gap={1}>
-            {switchBtn('master', cfg.enabled ? 'on' : 'off', cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () =>
-              setConfig($, { enabled: !cfg.enabled }),
-            )}
-            {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, () => update($, tabAtom, (): Tab => 'settings'))}
-          </Box>
-        </Box>
-        {deduped > 0 && <Text {...dimP}>กันงานซ้ำแล้ว {deduped} ครั้งใน session นี้</Text>}
-        {notice && <Text color="warning">⚠ {notice}</Text>}
-      </Box>
-    )
-
-    const settingsHead = (
-      <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
-        <Text bold>ตั้งค่า</Text>
-        {iconBtn('back', 'กลับ', ICON_BACK, () => update($, tabAtom, (): Tab => 'main'))}
-      </Box>
-    )
-
-    const data = (() => {
-      const startOfToday = startOfDay(now)
-      const from =
-        range === 'today' ? startOfToday : range === 'week' ? now - 7 * 86_400_000 : 0
-      // ตัดรายการที่ถูกบล็อก (ของเก่าที่เคยบันทึกไว้) ออกจากทุกส่วนของแผง
-      const list = runs.filter(r => (range === 'session' ? r.sessionId === sessionId : r.startedAt >= from) && r.status !== 'denied')
-      const counted = list
-      const byRole = new Map<string, { n: number; tok: number; models: Set<string> }>()
-      for (const r of counted) {
-        const k = roleLabel(r.role)
-        const g = byRole.get(k) ?? { n: 0, tok: 0, models: new Set<string>() }
-        g.n++
-        g.tok += totalTok(r)
-        g.models.add(modelName(r.model))
-        byRole.set(k, g)
-      }
-      const roleRows = [...byRole.entries()].sort((a, b) => b[1].tok - a[1].tok)
-      const maxTok = Math.max(1, ...roleRows.map(([, g]) => g.tok))
-      // หน้าหลักแสดงของ session นี้เสมอ ไม่ตามช่วงเวลาที่เลือกในหน้าตั้งค่า; ตัวที่ยังทำอยู่แสดงต่อแม้ /clear แล้ว
-      const tasks = runs.filter(r => r.status !== 'denied' && (r.sessionId === sessionId || isLive(r, now)))
-      const recent = [...tasks].reverse().slice(0, 15)
-
-      // token แยกตามโมเดล: thread หลัก (เก็บรายวัน) + sub-agents (จาก runs)
-      const modelRows = tokensByModel(mainDays.filter(d => range === 'session' || d.at + DAY_MS > from), counted)
-      const maxModelTok = Math.max(1, ...modelRows.map(([, g]) => g.main + g.sub))
-      return { counted, roleRows, maxTok, taskCount: tasks.length, recent, modelRows, maxModelTok }
-    })()
-    const { counted, roleRows, maxTok, taskCount, recent, modelRows, maxModelTok } = data
-
-    const limits = freshLimits(usage.limits, now)
-
-    // วงแหวนซ้อน: นอก 7 วัน, กลาง 5 ชม., ใน context (terminal วาดเป็นแถบสีเดียวกัน)
-    const limitRing = (kind: string, color: Color, ink: string) => {
-      const l = limits.find(x => x.kind === kind)
-      const [reset, left] = fmtReset(l?.resetsAt, now, kind === 'five_hour')
-      const sub = !l ? 'ไม่มีข้อมูล' : left ? `รีเซ็ต${left}` : reset || (kind === 'five_hour' ? 'ยังไม่เริ่มรอบใหม่' : '')
-      return { label: LIMIT_LABEL[kind] ?? kind, pct: l?.percent, color, ink, sub }
-    }
-    const ring = { week: ringColor(cfg, 'week'), five: ringColor(cfg, 'five'), context: ringColor(cfg, 'context') }
-    const rings = [
-      limitRing('seven_day', ring.week, inkFor(ring.week)),
-      limitRing('five_hour', ring.five, inkFor(ring.five)),
-      {
-        label: 'Context',
-        pct: usage.contextWindow > 0 ? (usage.contextPercent ?? 0) : undefined,
-        color: ring.context,
-        ink: inkFor(ring.context),
-        sub: usage.contextWindow > 0 ? `${fmtTok(usage.contextTokens ?? 0)} / ${fmtTok(usage.contextWindow)}` : 'ไม่มีข้อมูล',
-      },
-    ]
-    const pctText = (p: number | undefined) => (p === undefined ? '–' : `${Math.round(p)}%`)
-    // สีวงคงที่ จึงเตือนใกล้เต็มที่ข้อความแทน
-    const warnColor = (p: number | undefined): Color | undefined =>
-      p === undefined || p < 70 ? undefined : p >= 90 ? 'error' : 'warning'
-    const otherLimits = limits.filter(l => l.kind !== 'seven_day' && l.kind !== 'five_hour')
-    const usageRow = (key: string, label: string, pct: number | undefined, sub: string, color?: Color) => {
-      const warn = warnColor(pct)
-      return (
-        <Box key={key} flexDirection="row" justifyContent="space-between" gap={1}>
-          <Text>
-            {color ? <Text color={color}>● </Text> : null}
-            {label}
-            {color ? null : ` ${pctText(pct)}`}
-          </Text>
-          {warn ? <Text color={warn}>{sub}</Text> : <Text {...dimP}>{sub}</Text>}
-        </Box>
-      )
-    }
-
-    const rangeSelect = (
-      <Select key="range" options={RANGE_OPTS} value={range} onSelect={v => update($, rangeAtom, () => v as HistoryRange)} />
-    )
-
-    // ----- หน้าหลัก: วงแหวน usage + Tasks -----
-    const mainPage = () => (
-      <Box flexDirection="column">
-        {card('card:usage', [
-          rich ? (
-            <Box flexDirection="row" justifyContent="center">
-              {svg(ringsSvg(rings), rings.map(r => `${r.label} ${pctText(r.pct)}`).join(', '), RINGS_PX, RINGS_PX)}
-            </Box>
-          ) : null,
-          <Box flexDirection="column">
-            {rings.map(r =>
-              rich
-                ? usageRow(`ring:${r.label}`, r.label, r.pct, r.sub, r.color)
-                : meter(`ring:${r.label}`, r.label, r.pct ?? 0, pctText(r.pct), r.color, r.sub),
-            )}
-            {otherLimits.map(l => {
-              const [reset, left] = fmtReset(l.resetsAt, now)
-              return usageRow(`lim:${l.kind}`, LIMIT_LABEL[l.kind] ?? l.kind, l.percent, left ? `รีเซ็ต${left}` : reset)
-            })}
-          </Box>,
-        ])}
-
-        {card('card:history', [
-          heading('Tasks', undefined, undefined, (
-            <Text {...dimP}>
-              {live.length > 0 ? `กำลังทำ ${live.length} · ` : ''}session นี้ {taskCount}
+        {sub ? (
+          <Box paddingLeft={LABEL_W + 2}>
+            <Text {...dim} {...tiny}>
+              {sub}
             </Text>
-          )),
-          recent.length === 0 ? <Text {...dimP}>session นี้ยังไม่มีงาน</Text> : null,
-          ...recent.map(r => {
-            const isOn = isLive(r, now)
-            const st = r.status === 'running' && !isOn ? 'unknown' : r.status
-            const [mark, color] = TASK_MARK[st]
-            return (
-              <Box key={`run:${r.agentId}`} flexDirection="row" alignItems={rich ? 'center' : 'flex-start'} gap={1}>
-                <Box flexShrink={0}>{rich ? svg(claudeSvg(st, stageOf(r.type)), STATUS_LABEL[st], 40, 38) : <Text color={color}>{mark}</Text>}</Box>
-                <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-                  <Text bold>{r.description || r.type}</Text>
-                  <Text {...dimP}>
-                    {modelName(r.model)}
-                    {r.effort ? ` · ${r.effort}` : ''} · {fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))} · {fmtTok(totalTok(r))} tokens
-                  </Text>
-                </Box>
-              </Box>
-            )
-          }),
-        ])}
+          </Box>
+        ) : null}
       </Box>
     )
+    const tokens = (n: number) => `${fmtTok(n)} tokens`
+
+    // ----- หน้าหลัก: โควตา, token ของ session, งาน -----
+
+    const mainPage = () => {
+      const limits = freshLimits(usage.limits, now)
+      const quota = (kind: string, color: string) => {
+        const l = limits.find(x => x.kind === kind)
+        const label = LIMIT_LABEL[kind] ?? kind
+        if (!l) return meter(`quota:${kind}`, label, 0, color, '–', 'ไม่มีข้อมูล')
+        const sub = fmtReset(l.resetsAt, now, kind !== 'five_hour') || (kind === 'five_hour' ? 'ยังไม่เริ่มรอบใหม่' : '')
+        return meter(`quota:${kind}`, label, l.percent, color, `${Math.round(l.percent)}%`, sub, 8, warnColor(l.percent))
+      }
+      const context = usage.contextWindow > 0 ? (usage.contextPercent ?? 0) : undefined
+
+      // แสดงของ session นี้เท่านั้น; ตัวที่ยังทำอยู่แสดงต่อแม้ /clear แล้ว; งานที่ถูกบล็อก (ประวัติเก่า) ไม่แสดง
+      const tasks = runs.filter(r => r.status !== 'denied' && (r.sessionId === sessionId || isLive(r, now))).reverse()
+      const live = tasks.filter(r => isLive(r, now))
+      const ended = tasks.filter(r => !isLive(r, now))
+      const used = (list: Run[]) => tokens(list.reduce((n, r) => n + totalTok(r), 0))
+      const models = tokensByModel(sessionDays, runs.filter(r => r.sessionId === sessionId))
+        .map(([name, value]) => ({ name, value, color: modelColor(name) }))
+        .filter(m => m.value > 0)
+
+      const taskRow = (r: Run, isOn: boolean) => {
+        const st = r.status === 'running' && !isOn ? 'unknown' : r.status
+        const [mark, color] = TASK_MARK[st]
+        const px = isOn ? 32 : 26
+        const time = fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))
+        return (
+          <Box key={`run:${r.agentId}`} flexDirection="row" alignItems={rich ? 'center' : 'flex-start'} gap={1} paddingY={isOn ? xs : 0}>
+            <Box width={rich ? 4 : 1} flexShrink={0} justifyContent="center">
+              {svg(claudeSvg(st, stageOf(r.role)), STATUS_LABEL[st], px, Math.round((px * 29) / 31)) ?? <Text color={color}>{mark}</Text>}
+            </Box>
+            <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+              <Text bold={isOn} {...small}>
+                {r.description || r.type}
+              </Text>
+              <Text {...tiny}>
+                {isOn ? <Text {...dim}>{roleLabel(r.role)}</Text> : <Text color={color}>{STATUS_LABEL[st]}</Text>}
+                <Text {...dim}>
+                  {' '}
+                  · {modelName(r.model)} · {time}
+                </Text>
+              </Text>
+            </Box>
+            <Box flexDirection="column" alignItems="flex-end" flexShrink={0}>
+              <Text bold {...small}>
+                {fmtTok(totalTok(r))}
+              </Text>
+              <Text {...dim} {...tiny}>
+                tokens
+              </Text>
+            </Box>
+          </Box>
+        )
+      }
+
+      return [
+        <Box key="quota" flexDirection="column" gap={xs}>
+          {quota('five_hour', quotaColor(cfg, 'five'))}
+          {quota('seven_day', quotaColor(cfg, 'week'))}
+          {limits.filter(l => l.kind !== 'five_hour' && l.kind !== 'seven_day').map(l => quota(l.kind, quotaColor(cfg, 'week')))}
+          {context === undefined
+            ? meter('quota:context', 'Context', 0, quotaColor(cfg, 'context'), '–', 'ไม่มีข้อมูล')
+            : meter(
+                'quota:context',
+                'Context',
+                context,
+                quotaColor(cfg, 'context'),
+                `${Math.round(context)}%`,
+                `${fmtTok(usage.contextTokens ?? 0)} จาก ${tokens(usage.contextWindow)}`,
+                8,
+                warnColor(context),
+              )}
+        </Box>,
+        models.length > 0 && (
+          <Box key="session" flexDirection="column" gap={xs}>
+            {heading('token ที่ใช้ใน session นี้', `รวม ${tokens(models.reduce((n, m) => n + m.value, 0))}`)}
+            {svg(stackSvg(models), models.map(m => `${m.name} ${fmtTok(m.value)}`).join(', '), undefined, 8) ?? (
+              <Box flexDirection="row">
+                {splitWidth(models.map(m => m.value), Math.max(models.length, cols - 2), 1).map((n, i) => (
+                  <Text key={`cell:${models[i]!.name}`} color={models[i]!.color as Color}>
+                    {'█'.repeat(n)}
+                  </Text>
+                ))}
+              </Box>
+            )}
+            <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+              {models.map(m => (
+                <Text key={`model:${m.name}`} {...tiny}>
+                  <Text color={m.color as Color}>● </Text>
+                  {m.name} {fmtTok(m.value)}
+                </Text>
+              ))}
+            </Box>
+          </Box>
+        ),
+        <Box key="live" flexDirection="column" gap={xs}>
+          {live.length > 0 ? heading(`กำลังทำ ${live.length} งาน`, used(live)) : heading('ไม่มีงานที่กำลังทำ')}
+          {live.length > 0 ? rows('live', live.map(r => taskRow(r, true))) : null}
+        </Box>,
+        ended.length > 0 && (
+          <Box key="ended" flexDirection="column" gap={xs}>
+            {heading(ended.length > MAX_ENDED ? `งานที่จบแล้ว (ล่าสุด ${MAX_ENDED} จาก ${ended.length})` : 'งานที่จบแล้ว', used(ended))}
+            {divider('line:ended')}
+            {ended.slice(0, MAX_ENDED).map(r => taskRow(r, false))}
+          </Box>
+        ),
+      ]
+    }
 
     // ----- หน้าตั้งค่า -----
-    // Select รับแต่ข้อความ: ที่ใส่ icon ในปุ่มได้จึงใช้ปุ่ม icon ที่กางตัวเลือกใต้แถวแทน
-    const choice = (id: RoleId, what: 'model' | 'effort', name: string, icon: string) => {
-      const key: Picker = `${what}:${id}`
-      return bareBtn(key, name, () => update($, pickerAtom, (p): Picker => (p === key ? '' : key)), svg(icon, name, 22, 22))
-    }
-    const options = (id: RoleId, rule: RoleRule) => {
-      const what = picker === `model:${id}` ? 'model' : picker === `effort:${id}` ? 'effort' : undefined
-      if (!canIcon || !what || !rule.enabled) return null
-      const list =
-        what === 'model'
-          ? MODEL_OPTS.map(o => ({ ...o, icon: modelLook(o.label).icon }))
-          : EFFORT_OPTS.map(o => ({ ...o, icon: effortIcon(o.value) }))
-      // ลอยทับแถวถัดไปจากที่ยึดสูง 0: ถ้าแทรกในหน้า ความสูงแผงเปลี่ยนทุกครั้งที่กาง/หุบ แล้ว scroll กระตุก
+
+    const colorPicker = (k: QuotaKey) => {
+      const color = quotaColor(cfg, k)
       return (
-        <Box key={`options:${id}`} height={0}>
-          <Box
-            key={`float:${id}`}
-            position="absolute"
-            top={0}
-            left={0}
-            right={0}
-            flexDirection="row"
-            flexWrap="wrap"
-            gap={1}
-            padding={1}
-            borderStyle="round"
-            backgroundColor="userMessageBackground"
-          >
-            {list.map(o => (
-              bareBtn(
-                `pick:${what}:${o.value}`,
-                o.value === rule[what] ? `${o.label} (ใช้อยู่)` : o.label,
-                async () => {
-                  await setRole($, id, { [what]: o.value })
-                  await update($, pickerAtom, (): Picker => '')
-                },
-                <Box
-                  flexDirection="column"
-                  alignItems="center"
-                  paddingX={1}
-                  backgroundColor={o.value === rule[what] ? PICKED : undefined}
-                >
-                  {svg(o.icon, '', 18, 18)}
-                  <Text>{o.label}</Text>
-                </Box>,
-              )
-            ))}
+        <Box key={`picker:${k}`} flexDirection="column" gap={xs}>
+          {svg(barSvg(60, color), `ตัวอย่างหลอด ${QUOTAS.find(q => q.key === k)!.label}`, undefined, 8)}
+          <Box flexDirection="row" flexWrap="wrap" gap={xs || 1}>
+            {PRESET_COLORS.map(c =>
+              canIcon ? (
+                bareBtn(`preset:${c}`, `ใช้สี ${c}`, () => setColor($, k, c), svg(swatchSvg(c, c === color), '', 24, 24))
+              ) : (
+                <Button key={`preset:${c}`} plain label={`ใช้สี ${c}`} onPress={() => setColor($, k, c)}>
+                  <Text color={c as Color}>{c === color ? '◉' : '●'}</Text>
+                </Button>
+              ),
+            )}
           </Box>
+          {Client ? <Client key="colorSliders" module="./color.tsx" width="100%" props={{ color }} /> : null}
+          <Input
+            key="hex"
+            label="รหัสสี"
+            value={color}
+            placeholder="#7ED69A"
+            submitLabel="ใช้สีนี้"
+            onSubmit={async v => {
+              const hex = toHex(v)
+              if (hex) await setColor($, k, hex)
+              else await update($, colorNoteAtom, () => 'รหัสสีต้องเป็นตัวเลข 0-9 หรือ A-F 6 ตัว เช่น #7ED69A')
+            }}
+          />
+          {colorNote ? (
+            <Text color="error" {...tiny}>
+              {colorNote}
+            </Text>
+          ) : null}
         </Box>
       )
     }
 
-    const settingsPage = () => (
-      <Box flexDirection="column">
-        {card('card:models', [
-          heading('การใช้ตามโมเดล', `รวม ${fmtTok(modelRows.reduce((t, [, g]) => t + g.main + g.sub, 0))} tokens`, ICON_CUBE, rangeSelect),
-          modelRows.length === 0 ? <Text {...dimP}>ยังไม่มีข้อมูลในช่วงนี้ (เริ่มนับตั้งแต่ติดตั้งเวอร์ชันนี้)</Text> : null,
-          modelRows.length > 0 ? (
-            <Box flexDirection="column" gap={1}>
-              {modelRows.map(([k, g]) => {
-                const look = modelLook(k)
-                return meter(
-                  `model:${k}`,
-                  k,
-                  ((g.main + g.sub) / maxModelTok) * 100,
-                  fmtTok(g.main + g.sub),
-                  'claude',
-                  `main ${fmtTok(g.main)} · sub-agents ${fmtTok(g.sub)}`,
-                  undefined,
-                  rich ? look.icon : undefined,
-                  look.grad,
-                )
-              })}
-            </Box>
-          ) : null,
-        ])}
-
-        {card('card:roles', [
-          heading('ระดับงาน', 'Claude เลือกตามความยาก'),
-          <Box flexDirection="column" gap={1}>
-            {ROLES.map(def => {
-              const rule = cfg.roles[def.id]
-              const toggle = () => setRole($, def.id, { enabled: !rule.enabled })
-              return (
-                <Box key={`level:${def.id}`} flexDirection="column">
-                  {field(
-                    `row:${def.id}`,
-                    <Box flexDirection="row">
-                      {canIcon ? (
-                        bareBtn(
-                          `en:${def.id}`,
-                          `${rule.enabled ? 'ปิด' : 'เปิด'}ระดับ${def.name}`,
-                          toggle,
-                          <Box flexDirection="row" alignItems="center" gap={1}>
-                            {svg(checkSvg(rule.enabled), '', 20, 20)}
-                            <Box flexDirection="column" flexShrink={1}>
-                              <Text bold={rule.enabled} dimColor={!rule.enabled}>
-                                {def.name}
-                              </Text>
-                              <Text {...dimP}>{def.hint}</Text>
-                            </Box>
-                          </Box>,
-                        )
-                      ) : (
-                        <Button key={`en:${def.id}`} plain onPress={toggle}>
-                          <Text color={rule.enabled ? 'success' : 'inactive'}>{rule.enabled ? '●' : '○'}</Text>
-                          <Text bold={rule.enabled} dimColor={!rule.enabled}>
-                            {' '}
-                            {def.name}
-                          </Text>
-                        </Button>
-                      )}
-                    </Box>,
-                    !rule.enabled ? null : canIcon ? (
-                      [
-                        choice(def.id, 'model', modelName(rule.model), modelLook(modelName(rule.model)).icon),
-                        choice(def.id, 'effort', `effort ${rule.effort === 'default' ? 'auto' : rule.effort}`, effortIcon(rule.effort)),
-                      ]
-                    ) : (
-                      [
-                        <Select
-                          key={`model:${def.id}`}
-                          options={MODEL_OPTS}
-                          value={rule.model}
-                          onSelect={v => setRole($, def.id, { model: v as ModelChoice })}
-                        />,
-                        <Select
-                          key={`effort:${def.id}`}
-                          options={EFFORT_OPTS}
-                          value={rule.effort}
-                          onSelect={v => setRole($, def.id, { effort: v as EffortChoice })}
-                        />,
-                      ]
-                    ),
-                    canIcon ? undefined : def.hint,
-                  )}
-                  {options(def.id, rule)}
-                </Box>
-              )
-            })}
-          </Box>,
-        ])}
-
-        {card('card:mode', [
-          heading(
-            'โหมดแบ่งงาน',
-            MODE_OPTS.find(o => o.value === modeOf(cfg))!.hint,
-            undefined,
+    const settingsPage = () => {
+      const mode = MODE_OPTS.findIndex(o => o.value === modeOf(cfg))
+      const today = startOfDay(now)
+      const days = tokensByModel(storedDays.filter(d => d.at === today), runs.filter(r => r.startedAt >= today && r.status !== 'denied')).filter(([, n]) => n > 0)
+      const dayTotal = days.reduce((n, [, v]) => n + v, 0)
+      return [
+        <Box key="mode" flexDirection="column" gap={xs}>
+          {heading('โหมดแบ่งงาน')}
+          {Client ? (
+            <Client key="modeSlider" module="./slider.tsx" width="100%" props={{ value: mode, labels: MODE_OPTS.map(o => o.label) }} />
+          ) : (
             <Select
               key="mode"
               options={MODE_OPTS.map(({ value, label }) => ({ value, label }))}
               value={modeOf(cfg)}
               onSelect={v => setConfig($, { mode: v as DelegationMode })}
-            />,
-          ),
-        ])}
-
-        {card('card:limits', [
-          heading('ขีดจำกัด'),
-          field(
-            'f:saver',
-            'สลับเป็น Haiku',
-            <Select
-              key="saver"
-              options={SAVER_OPTS}
-              value={String(cfg.saverAt)}
-              onSelect={v => setConfig($, { saverAt: Number(v) })}
-            />,
-            'ทุกระดับใช้ Haiku เมื่อ usage 5 ชม. ถึงระดับนี้',
-          ),
-          field(
-            'f:parallel',
-            'ทำงานพร้อมกันสูงสุด',
-            <Select
-              key="maxParallel"
-              options={PARALLEL_OPTS}
-              value={String(cfg.maxParallel)}
-              onSelect={v => setConfig($, { maxParallel: Number(v) })}
-            />,
-            'จำนวน sub-agent ที่รันพร้อมกันได้',
-          ),
-        ])}
-
-        {card('card:agentUse', [
-          heading(
-            'การใช้ตามระดับ',
-            `${counted.length} ครั้ง · ${fmtTok(counted.reduce((n, r) => n + totalTok(r), 0))} tokens`,
-            ICON_USAGE,
-            <Button key="clear" variant="secondary" dimColor onPress={() => clearRuns($)}>
-              ล้างประวัติ
-            </Button>,
-          ),
-          roleRows.length > 0 ? (
-            <Box flexDirection="column" gap={1}>
-              {roleRows.map(([k, g]) =>
-                meter(`role:${k}`, k, (g.tok / maxTok) * 100, fmtTok(g.tok), 'claude', `${g.n} ครั้ง · ${[...g.models].join(', ')}`, undefined, undefined, [
-                  DARK.accent,
-                  '#a78bfa',
-                ]),
-              )}
-            </Box>
-          ) : null,
-        ])}
-
-        {card('card:band', [
-          heading(
-            'แถบเหนือช่องพิมพ์',
-            'แสดงสถานะเหนือช่องพิมพ์',
-            undefined,
-            switchBtn('bandToggle', cfg.hideBand ? 'off' : 'on', cfg.hideBand ? 'แสดงแถบ' : 'ซ่อนแถบ', () =>
-              setConfig($, { hideBand: !cfg.hideBand }),
+            />
+          )}
+          <Text {...dim} {...tiny}>
+            {MODE_OPTS[mode]!.hint}
+          </Text>
+        </Box>,
+        <Box key="roles" flexDirection="column" gap={xs}>
+          {heading('ระดับงาน', 'โมเดลและ effort')}
+          {rows('roles', [
+            ...ROLES.map(def =>
+              field(`row:${def.id}`, def.name, def.hint, [
+                <Box key={`cell:model:${def.id}`} width={15}>
+                  <Select
+                    key={`model:${def.id}`}
+                    options={MODEL_OPTS}
+                    value={cfg.roles[def.id].model}
+                    onSelect={v => setRole($, def.id, { model: v as ModelChoice })}
+                  />
+                </Box>,
+                <Box key={`cell:effort:${def.id}`} width={12}>
+                  <Select
+                    key={`effort:${def.id}`}
+                    options={EFFORT_OPTS}
+                    value={cfg.roles[def.id].effort}
+                    onSelect={v => setRole($, def.id, { effort: v as EffortChoice })}
+                  />
+                </Box>,
+              ]),
             ),
-          ),
-        ])}
-
-        {card('card:rings', [
-          heading('สีวงแหวน usage'),
-          ...RING_OPTS.map(({ key: k, label }) => {
-            const cur = ringColor(cfg, k)
-            const pick = (c: string) => setConfig($, { ringColors: { ...cfg.ringColors, [k]: c } })
-            return (
-              <Box key={`ring:${k}`} flexDirection="column">
-                <Text>{label}</Text>
-                <Box flexDirection="row" flexWrap="wrap" alignItems="center" gap={1}>
-                  {RING_PRESETS.map(c =>
-                    canIcon ? (
-                      bareBtn(`ring:${k}:${c}`, c === cur ? `${label} ${c} (ใช้อยู่)` : `${label} ${c}`, () => pick(c), svg(swatchSvg(c, c === cur), '', 22, 22))
-                    ) : (
-                      <Button key={`ring:${k}:${c}`} plain onPress={() => pick(c)}>
-                        <Text color={c}>{c === cur ? '◉' : '●'}</Text>
-                      </Button>
-                    ),
-                  )}
+            field(
+              'f:parallel',
+              'ทำงานพร้อมกันสูงสุด',
+              'จำนวน sub-agent ที่ทำงานพร้อมกันได้',
+              <Box width={12}>
+                <Select
+                  key="maxParallel"
+                  options={PARALLEL_OPTS}
+                  value={String(cfg.maxParallel)}
+                  onSelect={v => setConfig($, { maxParallel: Number(v) })}
+                />
+              </Box>,
+            ),
+          ])}
+        </Box>,
+        <Box key="today" flexDirection="column" gap={xs}>
+          {heading('token ที่ใช้วันนี้', dayTotal > 0 ? `รวม ${tokens(dayTotal)}` : undefined)}
+          {days.length === 0 ? (
+            <Text {...dim} {...tiny}>
+              วันนี้ยังไม่มีการใช้
+            </Text>
+          ) : null}
+          {days.map(([name, n]) => meter(`today:${name}`, name, (n / dayTotal) * 100, modelColor(name), fmtTok(n), '', 6))}
+        </Box>,
+        <Box key="more" flexDirection="column" gap={xs}>
+          {canIcon ? (
+            bareBtn('more', more ? 'หุบเพิ่มเติม' : 'กางเพิ่มเติม', () => update($, moreAtom, m => !m), (
+              <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+                <Text bold {...small}>
+                  เพิ่มเติม
+                </Text>
+                {svg(chevronSvg(more), '', 16, 16)}
+              </Box>
+            ))
+          ) : (
+            <Button key="more" plain onPress={() => update($, moreAtom, m => !m)}>
+              {more ? '▾ เพิ่มเติม' : '▸ เพิ่มเติม'}
+            </Button>
+          )}
+          {more
+            ? rows('more', [
+                field(
+                  'f:band',
+                  'แถบเหนือช่องพิมพ์',
+                  'แสดงจำนวนงานและปุ่มเหนือช่องพิมพ์',
+                  switchBtn('bandToggle', !cfg.hideBand, cfg.hideBand ? 'แสดงแถบ' : 'ซ่อนแถบ', () => setConfig($, { hideBand: !cfg.hideBand })),
+                ),
+                <Box key="f:colors" flexDirection="column" gap={xs} paddingY={xs}>
+                  <Text {...small}>สีหลอดโควตา</Text>
+                  <Box flexDirection="row" gap={rich ? 2 : 1} flexWrap="wrap">
+                    {QUOTAS.map(({ key: k, label }) => {
+                      const toggle = async () => {
+                        await update($, colorNoteAtom, () => '')
+                        await update($, pickerAtom, p => (p === k ? '' : k))
+                      }
+                      const name = picker === k ? `ปิดช่องเลือกสี ${label}` : `เลือกสีหลอด ${label}`
+                      return canIcon ? (
+                        bareBtn(
+                          `color:${k}`,
+                          name,
+                          toggle,
+                          <Box flexDirection="row" alignItems="center" gap={1}>
+                            {svg(swatchSvg(quotaColor(cfg, k), picker === k), '', 24, 24)}
+                            <Text bold={picker === k} {...small}>
+                              {label}
+                            </Text>
+                          </Box>,
+                        )
+                      ) : (
+                        <Button key={`color:${k}`} plain label={name} onPress={toggle}>
+                          <Text color={quotaColor(cfg, k) as Color}>● </Text>
+                          <Text bold={picker === k}>{label}</Text>
+                        </Button>
+                      )
+                    })}
+                  </Box>
+                  {picker ? colorPicker(picker) : null}
+                </Box>,
+                field(
+                  'f:reset',
+                  'คืนค่าเริ่มต้น',
+                  'โหมด ระดับงาน งานพร้อมกัน และสีหลอด',
                   <Button
-                    key={`ring:${k}:reset`}
-                    variant="secondary"
-                    dimColor
-                    onPress={() => {
-                      const { [k]: _drop, ...rest } = cfg.ringColors ?? {}
-                      return setConfig($, { ringColors: rest })
+                    key="reset"
+                    plain
+                    label="คืนค่าเริ่มต้น"
+                    onPress={async () => {
+                      const v = await setConfig($, { ...DEFAULT_CONFIG, enabled: cfg.enabled, hideBand: cfg.hideBand })
+                      for (const r of ROLES) await syncAgent($, r.id, v)
                     }}
                   >
-                    ค่าเริ่มต้น
-                  </Button>
-                </Box>
-              </Box>
-            )
-          }),
-        ])}
+                    <Text bold {...small}>
+                      คืนค่า
+                    </Text>
+                  </Button>,
+                ),
+              ])
+            : null}
+        </Box>,
+      ]
+    }
 
-        <Box flexDirection="row" gap={1} marginTop={1}>
-          <Button key="refresh" variant="secondary" dimColor onPress={() => refreshUsage($)}>
-            รีเฟรช
-          </Button>
-          <Button
-            key="reset"
-            variant="secondary"
-            dimColor
-            onPress={async () => {
-              const v = await setConfig($, { ...DEFAULT_CONFIG, enabled: cfg.enabled, hideBand: cfg.hideBand })
-              for (const r of ROLES) await syncAgent($, r.id, v)
-            }}
-          >
-            คืนค่าเริ่มต้น
-          </Button>
+    const isSettings = tab === 'settings'
+    const head = (
+      <Box key="head" flexDirection="column">
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+          <Text>
+            {isSettings || canIcon ? null : <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>}
+            <Text bold>{isSettings ? 'ตั้งค่า' : 'sub-agents'}</Text>
+            <Text {...dim} {...small}>
+              {' '}
+              {isSettings ? `v${VERSION}` : cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}
+            </Text>
+          </Text>
+          {isSettings ? (
+            iconBtn('back', 'กลับ', ICON_BACK, () => update($, tabAtom, (): Tab => 'main'))
+          ) : (
+            <Box flexDirection="row" alignItems="center" gap={1}>
+              {switchBtn('master', cfg.enabled, cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () => setConfig($, { enabled: !cfg.enabled }))}
+              {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, async () => {
+                await pullStore($).catch(() => undefined)
+                await update($, tabAtom, (): Tab => 'settings')
+              })}
+            </Box>
+          )}
         </Box>
+        {!isSettings && deduped > 0 ? (
+          <Text {...dim} {...tiny}>
+            กันงานซ้ำแล้ว {deduped} ครั้งใน session นี้
+          </Text>
+        ) : null}
+        {!isSettings && notice ? <Text color="warning">⚠ {notice}</Text> : null}
       </Box>
     )
-
     const tree = (
-      <Box flexDirection="column" {...(rich ? { width: '100%' as const } : { paddingX: 1 })}>
-        {tab === 'settings' ? settingsHead : status}
-        {tab === 'settings' ? settingsPage() : mainPage()}
+      <Box flexDirection="column" gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })}>
+        {head}
+        {isSettings ? settingsPage() : mainPage()}
       </Box>
     )
     drawn = { key, tree }
