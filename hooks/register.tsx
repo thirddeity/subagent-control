@@ -41,7 +41,7 @@ import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '1.0.1'
+const VERSION = '1.0.2'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -230,7 +230,7 @@ async function liveAgents($: EngineInterface, runs: Run[], now: number) {
     // engine เก่าหรือ list ล้มเหลว: ใช้ประวัติแทน
   }
   return runs
-    .filter(r => isLive(r, now))
+    .filter(r => isLive(r, now) && !r.workflow)
     .map(r => ({ id: r.agentId, description: r.description, type: r.type, status: 'running' as const }))
 }
 
@@ -304,7 +304,14 @@ function modelName(m: string): string {
   for (const k of ['opus', 'sonnet', 'haiku', 'fable']) if (m.toLowerCase().includes(k)) return k[0]!.toUpperCase() + k.slice(1)
   return m || '?'
 }
-const roleLabel = (r: Run['role']) => ROLE_BY_ID[r as RoleId]?.name ?? OLD_ROLE_NAMES[r] ?? 'อื่น ๆ'
+const roleLabel = (r: Run) => ROLE_BY_ID[r.role as RoleId]?.name ?? OLD_ROLE_NAMES[r.role] ?? (r.workflow ? 'Workflow' : 'อื่น ๆ')
+/** type "?" = จบแล้วแต่ engine ไม่เคยบอกตอนเริ่ม */
+const runName = (r: Run) => r.description || (r.type === '?' ? 'ไม่ทราบชื่อ' : r.type)
+/** workflow ที่ไม่ได้ตั้งชื่อ agent ส่งคำสั่งทั้งก้อนมาเป็นชื่อ: เหลือบรรทัดเดียวสั้น ๆ */
+const shortName = (s: string) => {
+  const line = [...s.replace(/\s+/g, ' ').trim()]
+  return line.length > 80 ? `${line.slice(0, 79).join('').trimEnd()}…` : line.join('')
+}
 const sumTok = (t: Tokens) => t.input + t.output + t.cacheRead + t.cacheWrite
 const totalTok = (r: Run) => sumTok(r) + (r.pending ? sumTok(r.pending) : 0)
 const NO_TOKENS: Tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
@@ -720,6 +727,7 @@ function widgets(els: Elements[keyof Elements], surface: string, draw?: number) 
 
 export const register: Register = on => {
   let scrolledAt = 0
+  let lastOffset = 0
   let drawn: { key: string; tree: RenderElement } | undefined
 
   on('session.start', async ($, e, next) => {
@@ -854,11 +862,6 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
-    scrolledAt = await $.clock.now()
-    return next(e)
-  })
-
   on('session.measure', async ($, e, next) => {
     const at = await $.clock.now()
     await update($, usageAtom, u => ({
@@ -896,7 +899,24 @@ export const register: Register = on => {
 
   // ตัดสินว่าจะให้แตก sub-agent ไหม และ role นั้นใช้ model อะไร
   on('agent.spawn', async ($, e, next) => {
-    if (e.resume !== undefined || e.workflow !== undefined) return next(e)
+    if (e.resume !== undefined) return next(e)
+    // workflow สั่งเอง ไม่ใช้กฎของ mod แต่ต้องจดชื่อไว้ตอนนี้ เพราะตอนจบ engine บอกแค่ id
+    if (e.workflow !== undefined) {
+      const startedAt = await $.clock.now()
+      const sessionId = await $.session.id()
+      const res = await next(e)
+      const agentId = res.agentId
+      // background = รันนอกเครื่อง: engine ไม่บอกตอนจบ ถ้าจดไว้จะค้างว่ากำลังทำ
+      if (res.deny === undefined && agentId !== undefined && !e.background) {
+        const name = { role: roleOf(e.subagentType) ?? 'other', type: e.subagentType, description: shortName(e.description), workflow: true as const }
+        await putRun($, agentId, found =>
+          found
+            ? { ...found, ...name }
+            : { agentId, sessionId, ...name, model: res.model ?? e.model ?? '', background: e.background, startedAt, status: 'running', ...NO_TOKENS, turns: 0, durationMs: 0 },
+        )
+      }
+      return res
+    }
 
     const cfg = await read($, configAtom)
     const now = await $.clock.now()
@@ -932,7 +952,7 @@ export const register: Register = on => {
     const runs = await read($, runsAtom)
     // ตรวจ + จองช่องแบบ synchronous (ห้ามมี await คั่น) เพื่อให้ call ที่มาพร้อมกันเห็นกัน
     if (cfg.maxParallel > 0) {
-      const running = new Set([...runs.filter(r => isLive(r, now)).map(r => r.agentId), ...inflight.map(x => x.id)]).size
+      const running = new Set([...runs.filter(r => isLive(r, now) && !r.workflow).map(r => r.agentId), ...inflight.map(x => x.id)]).size
       if (running >= cfg.maxParallel) {
         return deny(`มี sub-agents ทำงานอยู่ ${running} ตัว ครบจำนวนที่ผู้ใช้อนุญาตแล้ว รอให้ตัวที่ทำอยู่เสร็จก่อน`)
       }
@@ -1126,6 +1146,12 @@ export const register: Register = on => {
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
     // ความสูงของแผง (บรรทัด); แบบ inline กรอบสูงตามเนื้อหา จึงไม่ยืด
     const fill = e.props.placement === 'inline' || e.props.placement === 'widget' ? 0 : (e.props.scroll?.bodyRows ?? 0)
+    // รู้ว่ากำลังเลื่อนจากตรงนี้ ไม่ใช้ ui.scroll: hook นั้นคั่นคำสั่งเลื่อน เลื่อนเร็วแล้ว engine ตอบตำแหน่งผิด
+    const offset = e.props.scroll?.offset ?? 0
+    if (offset !== lastOffset) {
+      lastOffset = offset
+      scrolledAt = await $.clock.now()
+    }
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
     const key = JSON.stringify([e.surface, cols, fill, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, deduped, storedDays, sessionDays, tick, sessionId])
@@ -1248,10 +1274,10 @@ export const register: Register = on => {
             </Box>
             <Box flexDirection="column" flexGrow={1} flexShrink={1}>
               <Text bold={isOn} {...small}>
-                {r.description || r.type}
+                {runName(r)}
               </Text>
               <Text {...tiny}>
-                {isOn ? <Text {...dim}>{roleLabel(r.role)}</Text> : <Text color={color}>{STATUS_LABEL[st]}</Text>}
+                {isOn ? <Text {...dim}>{roleLabel(r)}</Text> : <Text color={color}>{STATUS_LABEL[st]}</Text>}
                 <Text {...dim}>
                   {' '}
                   · {modelName(r.model)} · {time}
@@ -1553,12 +1579,22 @@ export const register: Register = on => {
         {!isSettings && notice ? <Text color="warning">⚠ {notice}</Text> : null}
       </Box>
     )
-    const tree = (
-      <Box flexDirection="column" gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })} {...(fill > 0 && !isSettings ? { minHeight: fill } : {})}>
+    const page = (
+      <Box flexDirection="column" flexShrink={0} gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })} {...(fill > 0 && !isSettings ? { minHeight: fill } : {})}>
         {head}
         {isSettings ? settingsPage() : mainPage()}
       </Box>
     )
+    // แอป desktop วาดแผงใหม่ทุกแถวที่เลื่อนผ่าน และถ้าเคยกดในแผงจะโฟกัสกล่องนอกสุดซ้ำทุกครั้งที่วาด หน้าจึงเด้ง
+    // กล่องแบบ overflowX="scroll" แอปไม่ทำให้โฟกัสได้ จึงไม่มีการโฟกัสซ้ำ; ข้างในกว้างเท่าแผง ข้อความยังขึ้นบรรทัดใหม่ตามเดิม
+    const tree =
+      e.surface === 'desktop' ? (
+        <Box flexDirection="column" overflowX="scroll" width="100%">
+          {page}
+        </Box>
+      ) : (
+        page
+      )
     drawn = { key, tree }
     return tree
   })

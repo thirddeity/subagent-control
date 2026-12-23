@@ -53,7 +53,7 @@ claude plugin install subagent-control --marketplace thirddeity/subagent-control
 ## หมายเหตุ
 
 - **Effort:** มีผลเมื่อ Claude เรียกระดับของ mod นี้โดยตรง ส่วน agent ในตัวจะถูกเปลี่ยนแค่ model
-- **Workflow:** agent ที่ workflow แตกออกมา และ agent ที่ resume ต่อจากเดิม ไม่ถูกกฎของ mod นี้
+- **Workflow:** agent ที่ workflow แตกออกมา และ agent ที่ resume ต่อจากเดิม ไม่ถูกกฎของ mod นี้ (agent ของ workflow เช่น Ultracode แสดงในแผงพร้อมชื่อ แต่ไม่นับในจำนวนที่ทำพร้อมกัน)
 
 ## ติดตั้ง + อัปเดตอัตโนมัติ (ทุกเครื่อง/ทุกบัญชี)
 

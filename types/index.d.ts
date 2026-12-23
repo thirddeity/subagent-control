@@ -53,6 +53,8 @@ export type Run = Tokens & {
   /** effort ที่ engine ส่งจริง (turn.step) หรือที่ตั้งไว้ของระดับนั้น; ไม่มี = ไม่ทราบ */
   effort?: string
   background: boolean
+  /** agent ที่ workflow (เช่น Ultracode) สั่ง: แสดงอย่างเดียว ไม่ใช้กฎของ mod */
+  workflow?: true
   startedAt: number
   endedAt?: number
   /** เริ่มรอบล่าสุดเมื่อถูกเรียกให้ทำต่อหลังจบไปแล้ว */

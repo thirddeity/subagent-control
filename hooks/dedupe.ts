@@ -116,7 +116,7 @@ export function findDuplicate(
   if (g !== 'check' && g !== 'plan' && g !== 'find') return undefined
   const activeIds = new Set(live.filter(a => isActive(a.status)).map(a => a.id))
   for (const r of [...runs].reverse()) {
-    if (r.status !== 'done' || r.endedAt === undefined || now - r.endedAt > RECENT_MS || activeIds.has(r.agentId)) continue
+    if (r.workflow || r.status !== 'done' || r.endedAt === undefined || now - r.endedAt > RECENT_MS || activeIds.has(r.agentId)) continue
     if (r.startedAt < sinceMs) continue
     if (sameTask(r, want, 0.8, false)) {
       return { kind: 'recent', id: r.agentId, description: r.description, type: r.type, endedAt: r.endedAt }

@@ -252,31 +252,35 @@ test('Remote control: ปุ่มบนแถบเป็น icon (ข้อค
 test('เลื่อนแผง: ใช้ภาพเดิม ไม่วาดใหม่จนกว่าข้อมูลหรือความกว้างเปลี่ยน และปุ่มยังกดได้', async ($, on) => {
   mock.store(on)
   on('agent.register', () => ({ value: undefined }) as never)
-  let draws = 0 // แผงอ่านนาฬิกาหนึ่งครั้งทุกครั้งที่วาดจริง
-  on('clock.now', () => {
-    draws++
-    return { value: Date.now() }
-  })
+  on('clock.now', () => ({ value: Date.now() }))
   on('agent.spawn', (_, e) => ({ model: e.model ?? 'x', agentId: 'a1' }))
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await $.agent.spawn(spawnArgs('Explore', 'ค้นไฟล์แรก'))
   await ui.redraw()
   const at = (offset: number, bodyColumns = 48) => ui.redraw({ ...PANE.props, bodyColumns, scroll: { offset, bodyRows: 60 } })
 
-  const first = draws
-  for (const offset of [6, 18, 27, 0]) await at(offset)
-  expect(draws).toBe(first)
+  // รูปทุกรูปไม่ซ้ำกันทุกครั้งที่วาดจริง: รูปชุดเดิม = ไม่ได้วาดใหม่
+  const drawing = async () => (await ui.findAll({ type: 'Svg' })).map(x => String(x.props.source)).join()
+
+  const first = await drawing()
+  expect(first).not.toBe('')
+  for (const offset of [6, 18, 27, 0]) {
+    await at(offset)
+    expect(await drawing()).toBe(first)
+  }
 
   await at(0, 60)
-  expect(draws).toBe(first + 1)
+  expect(await drawing()).not.toBe(first)
 
   await ui.press({ key: 'master' })
   expect(nameOf(await ui.find({ type: 'Button', key: 'master' }))).toContain('เปิด sub-agents')
   // ค่าที่เคยถูกเขียนแล้วก็ต้องเทียบได้ว่าไม่เปลี่ยน
   await at(3, 60)
-  const settled = draws
-  for (const offset of [9, 20]) await at(offset, 60)
-  expect(draws).toBe(settled)
+  const settled = await drawing()
+  for (const offset of [9, 20]) {
+    await at(offset, 60)
+    expect(await drawing()).toBe(settled)
+  }
   await ui.press({ key: 'settings' })
   expect(await ui.find({ type: 'Button', key: 'back' })).toBeDefined()
   await ui.unmount()
@@ -395,7 +399,8 @@ test('แถบเหนือช่องพิมพ์: บรรทัดเ
 test('ไม่มีงานที่กำลังทำ: ข้อความอยู่กลางพื้นที่ที่เหลือ หน้ายืดเต็มแผง; แบบ inline และหน้าตั้งค่าไม่ยืด', async ($, on) => {
   on('clock.now', () => ({ value: Date.now() }))
   await started($, on, {})
-  const root = async (ui: { find: (q: never) => Promise<unknown> }) => ((await ui.find({ type: 'Box' } as never)) as { props: { minHeight?: number } }).props.minHeight
+  // กล่องแรกคือกล่องเลื่อนของ desktop กล่องถัดไปคือตัวหน้า
+  const root = async (ui: { findAll: (q: never) => Promise<unknown> }) => ((await ui.findAll({ type: 'Box' } as never)) as { props: { minHeight?: number } }[])[1]!.props.minHeight
   const dock = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await root(dock as never)).toBe(60)
   expect((await dock.find({ type: 'Box', key: 'idle' }))?.props).toMatchObject({ flexGrow: 1, alignItems: 'center', justifyContent: 'center' })
@@ -1036,5 +1041,54 @@ test('แผงวาดใหม่: รูปทุกรูปไม่ซ้
   const d = await sources()
   await ui.redraw({ ...PANE.props, scroll: { offset: 12, bodyRows: 60 } })
   expect([...(await sources())]).toEqual([...d])
+  await ui.unmount()
+})
+
+test('แผงบน desktop: กล่องนอกสุดเป็นแบบที่แอปไม่โฟกัสซ้ำตอนเลื่อน (กดในแผงแล้ว scroll ไม่กระตุก)', async ($, on) => {
+  mock.store(on)
+  on('agent.register', () => ({ value: undefined }) as never)
+  on('clock.now', () => ({ value: 1_000_000 }))
+  const root = async (surface: 'desktop' | 'terminal') => {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const boxes = await ui.findAll({ type: 'Box' })
+    await ui.unmount()
+    return boxes[0]?.props.overflowX
+  }
+  expect(await root('desktop')).toBe('scroll')
+  expect(await root('terminal')).toBe(undefined)
+})
+
+test('Workflow (Ultracode): task มีชื่อตั้งแต่เริ่มจนจบ และไม่กินจำนวนพร้อมกันหรือกันงานซ้ำของ Agent tool', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  await started($, on, { maxParallel: 1 })
+  const wf = (description: string, agentIndex: number, background = false) =>
+    $.agent.spawn({ ...(spawnArgs('workflow-subagent', description) as object), background, workflow: { runId: 'wf_1', agentIndex } } as never)
+  const done = (agentId: string) =>
+    $.turn.complete({ agentId, reason: 'answer', answer: 'ok', durationMs: 1000, usage: { model: 'claude-opus-5-6', input_tokens: 10, output_tokens: 0 } } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const shows = async (text: string | RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+
+  await wf('review:alpha parser', 1)
+  await wf(`ตรวจไฟล์\n  ${'ยาว '.repeat(60)}`, 2)
+  expect(await shows('review:alpha parser')).toBe(true)
+  expect(await shows(/^ตรวจไฟล์ ยาว .*…$/)).toBe(true)
+  expect(await shows(/^Workflow/)).toBe(true)
+  // workflow ทำอยู่ 2 ตัว แต่ตั้งไว้ 1: Agent tool ยังสั่งได้
+  expect((await $.agent.spawn(spawnArgs('Explore', 'ค้นไฟล์แรก'))).deny).toBeUndefined()
+
+  for (const id of ['a1', 'a2', 'a3']) await done(id)
+  expect(await shows('review:alpha parser')).toBe(true)
+  // งานของ workflow ที่เพิ่งเสร็จไม่บล็อกงานชื่อเดียวกันจาก Agent tool
+  expect((await $.agent.spawn(spawnArgs('general-purpose', 'review:alpha parser'))).deny).toBeUndefined()
+
+  // รันนอกเครื่อง: engine ไม่บอกตอนจบ จึงไม่แสดงค้างว่ากำลังทำ
+  await wf('remote:gamma', 3, true)
+  expect(await shows('remote:gamma')).toBe(false)
+
+  // agent ที่ engine ไม่ได้บอกตอนเริ่ม (เช่น workflow ลองใหม่เอง) ไม่ขึ้น ?
+  await done('unseen')
+  expect(await shows('ไม่ทราบชื่อ')).toBe(true)
+  expect(await shows('?')).toBe(false)
   await ui.unmount()
 })
