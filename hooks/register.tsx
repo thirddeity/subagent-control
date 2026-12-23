@@ -41,7 +41,7 @@ import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '1.0.0'
+const VERSION = '1.0.1'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -88,7 +88,7 @@ const ROLES: RoleDef[] = [
   {
     id: 'standard',
     name: 'ทั่วไป',
-    hint: 'งานปกติที่โจทย์ชัด',
+    hint: 'task ปกติที่โจทย์ชัด',
     forModel:
       'Standard tier, any kind of work with a clear brief: implement a feature, write a document, build a screen from a decided design, look something up and summarize it.',
     when: 'ordinary work with a clear brief, including writing documents, building a decided design and focused research',
@@ -98,7 +98,7 @@ const ROLES: RoleDef[] = [
   {
     id: 'light',
     name: 'เบา',
-    hint: 'งานซ้ำ ค้นหา รันคำสั่ง',
+    hint: 'task ซ้ำ ๆ ค้นหา รันคำสั่ง',
     forModel:
       'Light tier, any mechanical work: search and read files, run tests, builds or commands and summarize the result, renames, formatting, small fixes. Fast and cheap.',
     when: 'mechanical work: searching, running tests, builds or commands, renames, formatting, small isolated fixes',
@@ -158,13 +158,13 @@ const usageAtom = atom({ plugin: 'subagent-control', key: 'usage' } as const, EM
 
 const MODEL_OPTS: { value: ModelChoice; label: string }[] = [
   { value: 'claude-opus-5-6', label: 'Opus 5.6' },
-  { value: 'claude-opus-5-5', label: 'Opus 5.5' },
   { value: 'claude-sonnet-5-6', label: 'Sonnet 5.6' },
-  { value: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
   { value: 'claude-haiku-5-5', label: 'Haiku 5.5' },
   { value: 'claude-fable-5-2', label: 'Fable 5.2' },
   { value: 'inherit', label: 'เหมือน main' },
 ]
+/** โมเดลที่เอาออกจากตัวเลือกแล้ว: ค่าที่เคยตั้งไว้ใช้รุ่นใหม่ในตระกูลเดียวกันแทน */
+const RETIRED_MODELS: Record<string, ModelChoice> = { 'claude-opus-5-5': 'claude-opus-5-6', 'claude-sonnet-5-5': 'claude-sonnet-5-6' }
 const EFFORT_OPTS: { value: EffortChoice; label: string }[] = [
   { value: 'default', label: 'auto' },
   { value: 'low', label: 'low' },
@@ -178,8 +178,8 @@ const PARALLEL_OPTS = ['0', '1', '2', '3', '4', '6', '8'].map(v => ({
   label: v === '0' ? 'ไม่จำกัด' : `${v} ตัว`,
 }))
 const MODE_OPTS: { value: DelegationMode; label: string; hint: string }[] = [
-  { value: 'economy', label: 'ประหยัด', hint: 'แบ่งเฉพาะงานใหญ่ ใช้ระดับต่ำไว้ก่อน' },
-  { value: 'normal', label: 'ปกติ', hint: 'วางแผน แบ่งงานพร้อมกัน รีวิวงานทุกชิ้น' },
+  { value: 'economy', label: 'ประหยัด', hint: 'แบ่งเฉพาะ task ใหญ่ ใช้ระดับต่ำไว้ก่อน' },
+  { value: 'normal', label: 'ปกติ', hint: 'วางแผน แบ่ง task ทำพร้อมกัน รีวิวทุก task' },
   { value: 'max', label: 'เค้นสมอง', hint: 'แบ่งละเอียด ใช้ระดับสูงไว้ก่อน รีวิวซ้ำอีกรอบ' },
 ]
 const modeOf = (cfg: Config): DelegationMode => (MODE_OPTS.some(o => o.value === cfg.mode) ? cfg.mode! : 'normal')
@@ -376,7 +376,10 @@ function parseConfig(v: unknown): Config {
   const c = v as Partial<Config>
   // เก็บเฉพาะช่องที่ยังมีอยู่: ค่าที่เลิกใช้ (ระดับเดิม, saverAt, การปิดรายระดับ) ต้องไม่ค้างไปมีผลโดยผู้ใช้มองไม่เห็น
   const roles = { ...DEFAULT_CONFIG.roles }
-  for (const { id } of ROLES) roles[id] = { ...roles[id], ...c.roles?.[id], enabled: true }
+  for (const { id } of ROLES) {
+    const rule = { ...roles[id], ...c.roles?.[id] }
+    roles[id] = { ...rule, model: RETIRED_MODELS[rule.model] ?? rule.model, enabled: true }
+  }
   return {
     enabled: c.enabled ?? DEFAULT_CONFIG.enabled,
     roles,
@@ -807,10 +810,10 @@ export const register: Register = on => {
       if (!opt) {
         const now = modeOf(await read($, configAtom))
         const cur = MODE_OPTS.find(o => o.value === now)!
-        return { text: `โหมดแบ่งงานตอนนี้: ${cur.label} (${cur.value}) · ใช้ /subagents mode economy|normal|max` }
+        return { text: `โหมดแบ่ง task ตอนนี้: ${cur.label} (${cur.value}) · ใช้ /subagents mode economy|normal|max` }
       }
       await setConfig($, { mode: opt.value })
-      return { text: `โหมดแบ่งงาน: ${opt.label} (มีผลกับคำอธิบาย Agent tool ตั้งแต่ข้อความถัดไป)` }
+      return { text: `โหมดแบ่ง task: ${opt.label} (มีผลกับคำอธิบาย Agent tool ตั้งแต่ข้อความถัดไป)` }
     }
     if (await isPaneOpen($)) {
       await closePane($)
@@ -944,7 +947,7 @@ export const register: Register = on => {
       )
       if (dup) {
         try {
-          $.ui.toast(`กันงานซ้ำ: "${e.description}" ซ้ำกับ "${dup.description}" ${dup.kind === 'running' ? 'ที่กำลังทำอยู่' : 'ที่เพิ่งเสร็จ'}`)
+          $.ui.toast(`กัน task ซ้ำ: "${e.description}" ซ้ำกับ "${dup.description}" ${dup.kind === 'running' ? 'ที่กำลังทำอยู่' : 'ที่เพิ่งเสร็จ'}`)
         } catch {
           // surface ที่ไม่มี toast
         }
@@ -1046,7 +1049,7 @@ export const register: Register = on => {
       remote.status === 'error' ? `Remote control เปิดไม่ได้: ${remote.detail}` : remote.isApp && remote.detail ? `Remote control ปิดไม่ได้: ${remote.detail}` : ''
     const now = await $.clock.now()
     const live = (await read($, runsAtom)).filter(r => isLive(r, now)).length
-    const state = !cfg.enabled ? 'sub-agents ปิดอยู่' : live > 0 ? `กำลังทำ ${live} งาน` : 'ไม่มีงานที่กำลังทำ'
+    const state = !cfg.enabled ? 'sub-agents ปิดอยู่' : live > 0 ? `กำลังทำ ${live} task` : 'ไม่มี task ที่กำลังทำ'
     const isOpen = await isPaneOpen($)
     // มิเตอร์และปุ่มนูนวาดได้เฉพาะแอป desktop; ที่อื่นเป็นข้อความ
     const isDesktop = e.surface === 'desktop' && canIcon && canSize
@@ -1121,9 +1124,11 @@ export const register: Register = on => {
     const tick = await read($, tickAtom)
     const sessionId = await $.session.id()
     const cols = e.props.bodyColumns ?? e.viewport?.columns ?? 50
+    // ความสูงของแผง (บรรทัด); แบบ inline กรอบสูงตามเนื้อหา จึงไม่ยืด
+    const fill = e.props.placement === 'inline' || e.props.placement === 'widget' ? 0 : (e.props.scroll?.bodyRows ?? 0)
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
-    const key = JSON.stringify([e.surface, cols, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, deduped, storedDays, sessionDays, tick, sessionId])
+    const key = JSON.stringify([e.surface, cols, fill, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, deduped, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
     const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn, small, tiny, canSize } = widgets(els, e.surface, ++paneDraws)
     // rich = วาดรูปได้; terminal ใช้ตัวอักษรแทน
@@ -1305,15 +1310,25 @@ export const register: Register = on => {
             </Box>
           </Box>
         ),
-        <Box key="live" flexDirection="column" gap={xs}>
-          {live.length > 0 ? heading(`กำลังทำ ${live.length} งาน`, used(live)) : heading('ไม่มีงานที่กำลังทำ')}
-          {live.length > 0 ? rows('live', live.map(r => taskRow(r, true))) : null}
-        </Box>,
+        live.length > 0 && (
+          <Box key="live" flexDirection="column" gap={xs}>
+            {heading(`กำลังทำ ${live.length} task`, used(live))}
+            {rows('live', live.map(r => taskRow(r, true)))}
+          </Box>
+        ),
         ended.length > 0 && (
           <Box key="ended" flexDirection="column" gap={xs}>
-            {heading(ended.length > MAX_ENDED ? `งานที่จบแล้ว (ล่าสุด ${MAX_ENDED} จาก ${ended.length})` : 'งานที่จบแล้ว', used(ended))}
+            {heading(ended.length > MAX_ENDED ? `task ที่จบแล้ว (ล่าสุด ${MAX_ENDED} จาก ${ended.length})` : 'task ที่จบแล้ว', used(ended))}
             {divider('line:ended')}
             {ended.slice(0, MAX_ENDED).map(r => taskRow(r, false))}
+          </Box>
+        ),
+        // กลางพื้นที่ที่เหลือด้านล่าง
+        live.length === 0 && (
+          <Box key="idle" flexDirection="column" flexGrow={1} alignItems="center" justifyContent="center" paddingY={1}>
+            <Text {...dim} {...small}>
+              ไม่มี task ที่กำลังทำ
+            </Text>
           </Box>
         ),
       ]
@@ -1366,7 +1381,7 @@ export const register: Register = on => {
       const dayTotal = days.reduce((n, [, v]) => n + v, 0)
       return [
         <Box key="mode" flexDirection="column" gap={xs}>
-          {heading('โหมดแบ่งงาน')}
+          {heading('โหมดแบ่ง task')}
           {Client ? (
             <Client key="modeSlider" module="./slider.tsx" width="100%" props={{ value: mode, labels: MODE_OPTS.map(o => o.label) }} />
           ) : (
@@ -1382,7 +1397,7 @@ export const register: Register = on => {
           </Text>
         </Box>,
         <Box key="roles" flexDirection="column" gap={xs}>
-          {heading('ระดับงาน', 'โมเดลและ effort')}
+          {heading('ระดับ task', 'โมเดลและ effort')}
           {rows('roles', [
             ...ROLES.map(def =>
               field(`row:${def.id}`, def.name, def.hint, [
@@ -1448,7 +1463,7 @@ export const register: Register = on => {
                 field(
                   'f:band',
                   'แถบเหนือช่องพิมพ์',
-                  'แสดงจำนวนงานและปุ่มเหนือช่องพิมพ์',
+                  'แสดงจำนวน task และปุ่มเหนือช่องพิมพ์',
                   switchBtn('bandToggle', !cfg.hideBand, cfg.hideBand ? 'แสดงแถบ' : 'ซ่อนแถบ', () => setConfig($, { hideBand: !cfg.hideBand })),
                 ),
                 <Box key="f:colors" flexDirection="column" gap={xs} paddingY={xs}>
@@ -1485,7 +1500,7 @@ export const register: Register = on => {
                 field(
                   'f:reset',
                   'คืนค่าเริ่มต้น',
-                  'โหมด ระดับงาน งานพร้อมกัน และสีหลอด',
+                  'โหมด ระดับ task จำนวนที่ทำพร้อมกัน และสีหลอด',
                   <Button
                     key="reset"
                     plain
@@ -1532,14 +1547,14 @@ export const register: Register = on => {
         </Box>
         {!isSettings && deduped > 0 ? (
           <Text {...dim} {...tiny}>
-            กันงานซ้ำแล้ว {deduped} ครั้งใน session นี้
+            กัน task ซ้ำแล้ว {deduped} ครั้งใน session นี้
           </Text>
         ) : null}
         {!isSettings && notice ? <Text color="warning">⚠ {notice}</Text> : null}
       </Box>
     )
     const tree = (
-      <Box flexDirection="column" gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })}>
+      <Box flexDirection="column" gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })} {...(fill > 0 && !isSettings ? { minHeight: fill } : {})}>
         {head}
         {isSettings ? settingsPage() : mainPage()}
       </Box>

@@ -105,9 +105,9 @@ test('ระดับกำหนด model: Plan→ยาก, general-purpose→
   expect((await ui.find({ type: 'Text', text: /ออกแบบ API/ }))?.text).toContain('ออกแบบ API')
 
   await ui.press({ key: 'settings' })
-  await ui.select({ key: 'model:standard', value: 'claude-opus-5-5' })
+  await ui.select({ key: 'model:standard', value: 'claude-fable-5-2' })
   await $.agent.spawn(spawnArgs('general-purpose', 'translate the landing page'))
-  expect(models[4]).toBe('claude-opus-5-5')
+  expect(models[4]).toBe('claude-fable-5-2')
   await ui.press({ key: 'back' })
   expect(await ui.find({ type: 'Button', key: 'master' })).toBeDefined()
   await ui.unmount()
@@ -357,7 +357,7 @@ test('หน้าตั้งค่า: เปิดแล้วรวมยอ
   await ui.press({ key: 'settings' })
   expect(await ui.find({ type: 'Text', text: 'รวม 80k tokens' })).toBeDefined()
   await ui.press({ key: 'back' })
-  expect(await ui.find({ type: 'Text', text: 'กำลังทำ 1 งาน' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'กำลังทำ 1 task' })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: 'งานอื่น' })).toBeUndefined()
   await ui.unmount()
 })
@@ -380,16 +380,34 @@ test('แถบเหนือช่องพิมพ์: บรรทัดเ
   await started($, on, {})
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
   const text = async (re: RegExp) => (await band.find({ type: 'Text', text: re }))?.text
-  expect(await text(/งาน/)).toBe('ไม่มีงานที่กำลังทำ')
+  expect(await text(/task/)).toBe('ไม่มี task ที่กำลังทำ')
   await $.session.measure({ rateLimits: [{ kind: 'five_hour', percentUsed: 38 }], context: { window: 0 } } as never)
   await $.agent.spawn(spawnArgs('subagent-control:standard', 'alpha parser'))
   await $.agent.spawn(spawnArgs('subagent-control:standard', 'beta docs'))
   await $.turn.complete({ reason: 'answer', answer: 'ok', durationMs: 1, usage: { model: 'claude-opus-5-6', input_tokens: 990_000, output_tokens: 0 } } as never)
-  expect(await text(/งาน/)).toBe('กำลังทำ 2 งาน')
+  expect(await text(/task/)).toBe('กำลังทำ 2 task')
   expect(await band.find({ type: 'Text', text: /Opus|990k|38%/ })).toBeUndefined()
   await $.command.run({ command: 'subagents', args: 'off' } as never)
   expect(await text(/sub-agents/)).toBe('sub-agents ปิดอยู่')
   await band.unmount()
+})
+
+test('ไม่มีงานที่กำลังทำ: ข้อความอยู่กลางพื้นที่ที่เหลือ หน้ายืดเต็มแผง; แบบ inline และหน้าตั้งค่าไม่ยืด', async ($, on) => {
+  on('clock.now', () => ({ value: Date.now() }))
+  await started($, on, {})
+  const root = async (ui: { find: (q: never) => Promise<unknown> }) => ((await ui.find({ type: 'Box' } as never)) as { props: { minHeight?: number } }).props.minHeight
+  const dock = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await root(dock as never)).toBe(60)
+  expect((await dock.find({ type: 'Box', key: 'idle' }))?.props).toMatchObject({ flexGrow: 1, alignItems: 'center', justifyContent: 'center' })
+  await $.agent.spawn(spawnArgs('subagent-control:standard', 'alpha parser'))
+  expect(await dock.find({ type: 'Box', key: 'idle' })).toBeUndefined()
+  await dock.press({ key: 'settings' })
+  expect(await root(dock as never)).toBeUndefined()
+  await dock.press({ key: 'back' })
+  await dock.unmount()
+  const inline = await $.ui.mount({ ...PANE, props: { ...PANE.props, placement: 'inline' }, surface: 'desktop' } as never)
+  expect(await root(inline as never)).toBeUndefined()
+  await inline.unmount()
 })
 
 test('หน้าหลัก: token ที่ใช้ใน session นี้เป็นเส้นเดียวแบ่งตามโมเดล', async ($, on) => {
@@ -451,9 +469,9 @@ test('แถบเหนือช่องพิมพ์: ค่าซ่อน
   })
   const { store } = await started($, on, { bandHidden: true } as never)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' } as never)
-  expect(await band.find({ type: 'Text', text: /งานที่กำลังทำ/ })).toBeDefined()
+  expect(await band.find({ type: 'Text', text: /task ที่กำลังทำ/ })).toBeDefined()
   await $.command.run({ command: 'subagents', args: 'band' } as never)
-  expect(await band.find({ type: 'Text', text: /งานที่กำลังทำ/ })).toBeUndefined()
+  expect(await band.find({ type: 'Text', text: /task ที่กำลังทำ/ })).toBeUndefined()
   expect((store.data['config-2'] as { hideBand?: boolean }).hideBand).toBe(true)
   await band.unmount()
 })
@@ -469,7 +487,7 @@ test('แถบเหนือช่องพิมพ์: ไม่มีสว
   on('clock.now', () => ({ value: Date.now() }))
 
   const band = await $.ui.mount({ ...BAND, surface: 'desktop' } as never)
-  const status = () => band.find({ type: 'Text', text: /งานที่กำลังทำ/ })
+  const status = () => band.find({ type: 'Text', text: /task ที่กำลังทำ/ })
   expect(await status()).toBeDefined()
   // ปุ่ม Remote control กับปุ่มเปิดแผงตอนแผงปิดอยู่
   expect((await band.findAll({ type: 'Button' })).map(b => b.key)).toEqual(['remote', 'band:pane'])
@@ -575,7 +593,7 @@ test('กันงานซ้ำ: spawn พร้อมกัน, waiting, เ�
   await ui.unmount()
 })
 
-test('อัปเกรดจาก 0.2.x: งานระดับเดิมนับเป็น "ยาก", ค่าโมเดลที่ตั้งไว้คงเดิม, ค่าที่เลิกใช้ไม่มีผลค้าง', async ($, on) => {
+test('อัปเกรดจาก 0.2.x: งานระดับเดิมนับเป็น "ยาก", โมเดล 5.5 ที่เอาออกแล้วใช้ 5.6 แทน, ค่าที่เลิกใช้ไม่มีผลค้าง', async ($, on) => {
   const now = Date.now()
   on('agent.offer', () => ({ isOffered: true }) as never)
   on('clock.now', () => ({ value: now }))
@@ -589,6 +607,7 @@ test('อัปเกรดจาก 0.2.x: งานระดับเดิม
       roles: {
         hardest: { enabled: true, model: 'claude-fable-5-2', effort: 'max' },
         careful: { enabled: false, model: 'claude-opus-5-5', effort: 'xhigh' }, // เคยปิดไว้
+        standard: { enabled: true, model: 'claude-sonnet-5-5', effort: 'low' },
       },
     } as never,
     { 'runs-2': [{ ...run, agentId: 'o1', role: 'hardest', description: 'งานเก่า' }, { ...run, agentId: 'o2', role: 'advisor', type: 'Plan', description: 'งานเก่ากว่า' }] },
@@ -596,7 +615,7 @@ test('อัปเกรดจาก 0.2.x: งานระดับเดิม
   await $.session.measure({ rateLimits: [{ kind: 'five_hour', percentUsed: 95 }], context: { window: 0 } } as never)
   const res = await $.agent.spawn(spawnArgs('subagent-control:careful', 'รีวิวโค้ด'))
   expect(res.deny).toBeUndefined()
-  expect(models).toEqual(['claude-opus-5-5'])
+  expect(models).toEqual(['claude-opus-5-6'])
   // ระดับเดิมที่ยังลงทะเบียนค้างใน session: ไม่เสนอให้ Claude
   const offered = async (id: string) => (await $.agent.offer({ agent: `subagent-control:${id}` } as never)).isOffered
   expect([await offered('hardest'), await offered('complex'), await offered('careful')]).toEqual([false, false, true])
@@ -605,13 +624,16 @@ test('อัปเกรดจาก 0.2.x: งานระดับเดิม
   const done = (await ui.findAll({ type: 'Svg' })).filter(x => x.props.alt === 'เสร็จ').map(x => plain(x.props.source))
   expect(done).toEqual([claudeSvg('done', 'standard'), claudeSvg('done', 'careful')])
   await ui.press({ key: 'settings' })
-  expect((await ui.find({ type: 'Select', key: 'model:careful' }))?.props.value).toBe('claude-opus-5-5')
+  expect((await ui.find({ type: 'Select', key: 'model:careful' }))?.props.value).toBe('claude-opus-5-6')
+  const standard = (await ui.find({ type: 'Select', key: 'model:standard' }))?.props as { value: string; options: { label: string }[] }
+  expect(standard.value).toBe('claude-sonnet-5-6')
+  expect(standard.options.map(o => o.label)).toEqual(['Opus 5.6', 'Sonnet 5.6', 'Haiku 5.5', 'Fable 5.2', 'เหมือน main'])
   expect((await ui.find({ type: 'Select', key: 'effort:careful' }))?.props.value).toBe('xhigh')
   expect(await ui.find({ key: 'model:hardest' })).toBeUndefined()
   await ui.select({ key: 'effort:careful', value: 'high' })
   // รุ่น 0.2.x ใน session อื่นอ่านไฟล์เดียวกัน: ค่าของรุ่นนั้นยังอยู่ครบ และไม่เห็นว่าระดับถูกปิด
   expect(store.data['config-2']).toMatchObject({ saverAt: 1, ringColors: { five: '#f59e0b' }, roles: { hardest: { model: 'claude-fable-5-2', effort: 'max' } } })
-  expect((store.data['config-2'] as Config).roles.careful).toEqual({ enabled: true, model: 'claude-opus-5-5', effort: 'high' })
+  expect((store.data['config-2'] as Config).roles.careful).toEqual({ enabled: true, model: 'claude-opus-5-6', effort: 'high' })
   await ui.unmount()
 })
 
@@ -645,14 +667,14 @@ test('Tasks: tokens เดินสดระหว่าง turn, จบแล�
   expect(store.writes).toBe(before)
   expect(await row(/Sonnet 5\.5 ·/)).toBe('ทั่วไป · Sonnet 5.5 · 2:11')
   expect(await row(/^20k$/)).toBeDefined()
-  expect(await row(/กำลังทำ 1 งาน/)).toBeDefined()
+  expect(await row(/กำลังทำ 1 task/)).toBeDefined()
   expect(await row(/20k tokens/)).toBeDefined()
   expect(String((await pose('กำลังทำ'))?.props.source)).toContain('class="dance"')
 
   await complete('a1', 'answer', { ...usage, input_tokens: 2000, output_tokens: 1000, cache_read_input_tokens: 16000, cache_creation_input_tokens: 1000 })
   expect(await row(/Sonnet 5\.5 ·/)).toBe('เสร็จ · Sonnet 5.5 · 1:15')
   expect(await row(/^20k$/)).toBeDefined()
-  expect(await row(/ไม่มีงานที่กำลังทำ/)).toBeDefined()
+  expect(await row(/ไม่มี task ที่กำลังทำ/)).toBeDefined()
   expect(String((await pose('เสร็จ'))?.props.source)).not.toContain('class="dance"')
 
   // ถูกหยุดกลางทางและไม่มียอดรวม: ยอดที่นับสดไว้ต้องไม่หาย
@@ -682,8 +704,8 @@ test('Tasks: แสดงเฉพาะงานของ session นี้ แ
     expect(await ui.find({ type: 'Text', text: /งานของเรา/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /เขียนคู่มือ/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /งานอีก session|งานก่อนอัปเดต/ })).toBeUndefined()
-    expect(await ui.find({ type: 'Text', text: 'กำลังทำ 1 งาน' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'งานที่จบแล้ว' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'กำลังทำ 1 task' })).toBeDefined()
+    expect(await ui.find({ type: 'Text', text: 'task ที่จบแล้ว' })).toBeDefined()
     await ui.unmount()
   }
   // ประวัติของ session อื่นยังอยู่ครบ

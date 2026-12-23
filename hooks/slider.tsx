@@ -41,7 +41,7 @@ const Slider: ClientModule<Props, State> = ({ value, labels }, surface) => {
 
   return (
     <Box flexDirection="column" width="100%">
-      {h('Svg', { source: sliderSvg(shown, st.hover), alt: `โหมดแบ่งงาน: ${labels[shown]}`, height: 24 })}
+      {h('Svg', { source: sliderSvg(shown, st.hover), alt: `โหมดแบ่ง task: ${labels[shown]}`, height: 24 })}
       <Box flexDirection="row">
         {labels.map((label, i) => (
           <Box key={label} width={i === 1 ? '34%' : '33%'} flexDirection="row" justifyContent={ALIGN[i]}>
