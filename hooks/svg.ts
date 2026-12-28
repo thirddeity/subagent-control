@@ -17,6 +17,14 @@ export const ICON_GEAR = strokeIcon(
     return `M${(9 + x * 5.2).toFixed(2)} ${(9 + y * 5.2).toFixed(2)}L${(9 + x * 7.4).toFixed(2)} ${(9 + y * 7.4).toFixed(2)}`
   }).join('')}" stroke-width="2.4"/>`,
 )
+const RELOAD = '<path d="M14.6 9A5.6 5.6 0 1 1 12.9 5"/><path d="M13.3 1.9v3.5H9.8"/>'
+/** หมุนระหว่างโหลด */
+export const reloadSvg = (isLoading: boolean) =>
+  strokeIcon(
+    isLoading
+      ? `<style>.r{animation:r .8s linear infinite;transform-origin:9px 9px}@keyframes r{to{transform:rotate(360deg)}}</style><g class="r">${RELOAD}</g>`
+      : RELOAD,
+  )
 export const chevronSvg = (isOpen: boolean) => strokeIcon(`<path d="${isOpen ? 'M5 11l4-4 4 4' : 'M5 7l4 4 4-4'}"/>`)
 
 // ---------- สีตามโมเดล ----------

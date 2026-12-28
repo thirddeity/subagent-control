@@ -80,6 +80,9 @@ export type UsageSnap = {
   contextWindow: number
 }
 
+/** ปุ่ม reload; note = ทำไมตัวเลขไม่สด */
+export type ReloadState = { isLoading: boolean; note?: string }
+
 /** token ของ thread หลักแยกตาม model (รายวัน; at = เที่ยงคืนของวันนั้น) */
 export type ModelDay = Tokens & {
   at: number
@@ -100,6 +103,7 @@ declare module 'claude-code' {
       /** แอปวาด Client ไม่ได้: ใช้ตัวเลือกแบบธรรมดาแทน */
       noClient: boolean
       remote: RemoteState
+      reload: ReloadState
       paneOpen: boolean
       notice: string
       deduped: number

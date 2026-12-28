@@ -1,6 +1,6 @@
 {
   "name": "subagent-control",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "แผง sub-agents: เปิด/ปิด sub-agents, ตั้งโมเดลและ effort ตามความยากของงาน 3 ระดับ, โควตา 5 ชั่วโมง / 7 วัน / Context, งานและ token ของแต่ละตัว และปุ่ม Remote control",
   "types": "./types/index.d.ts",
   "icon": "./.claude-plugin/icon.png"

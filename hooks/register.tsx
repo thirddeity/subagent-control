@@ -15,6 +15,7 @@ import type {
   Run,
   Tab,
   Tokens,
+  ReloadState,
   UsageSnap,
 } from '../types'
 import { duplicateReason, findDuplicate, taskKey } from './dedupe'
@@ -29,6 +30,7 @@ import {
   modelColor,
   PANE_KEY_W,
   paneKeySvg,
+  reloadSvg,
   remoteSvg,
   PRESET_COLORS,
   splitWidth,
@@ -41,7 +43,7 @@ import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '1.0.2'
+const VERSION = '1.0.3'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
@@ -139,6 +141,7 @@ const pickerAtom = atom({ plugin: 'subagent-control', key: 'picker' } as const, 
 const colorNoteAtom = atom({ plugin: 'subagent-control', key: 'colorNote' } as const, '')
 const noClientAtom = atom({ plugin: 'subagent-control', key: 'noClient' } as const, false)
 const remoteAtom = atom({ plugin: 'subagent-control', key: 'remote' } as const, { status: 'off' } as RemoteState)
+const reloadAtom = atom({ plugin: 'subagent-control', key: 'reload' } as const, { isLoading: false } as ReloadState)
 const paneOpenAtom = atom({ plugin: 'subagent-control', key: 'paneOpen' } as const, false)
 const configAtom = atom({ plugin: 'subagent-control', key: 'config' } as const, DEFAULT_CONFIG, {
   shape: 'config-4',
@@ -546,13 +549,13 @@ const SKILL_POLICY = [
   'Pick the most specific one, skip this when nothing fits or for a plain question, and do not load the same skill again while its instructions are still in this conversation. Never start a skill that says only the user may start it. A skill does not widen the request: still get the user\'s yes for anything that publishes, sends, deletes, spends money or is otherwise hard to undo.',
 ].join('\n')
 
-async function refreshUsage($: EngineInterface) {
+async function refreshUsage($: EngineInterface, live?: LimitSnap[]) {
   const u = await $.session.usage()
   const at = await $.clock.now()
   await update($, usageAtom, () => ({
     at,
     startedAt: u.startedAt,
-    limits: u.rateLimits.map(l => ({ kind: l.kind, percent: l.percentUsed, resetsAt: l.resetsAt })),
+    limits: live ?? u.rateLimits.map(l => ({ kind: l.kind, percent: l.percentUsed, resetsAt: l.resetsAt })),
     contextPercent: u.context.percent,
     contextTokens: u.context.tokens,
     contextWindow: u.context.window,
@@ -657,6 +660,51 @@ async function stopRemote($: EngineInterface) {
   await child?.return(undefined as never)
 }
 
+// ---------- reload ----------
+
+/** ชื่อหลอดที่แอปใช้ -> ชื่อที่ engine ใช้; หลอดอื่น (เช่น รายสัปดาห์แยกโมเดล) แผงไม่แสดง */
+const appLimitKind = (label: string) => (/^5-hour/i.test(label) ? 'five_hour' : /^weekly.*all models/i.test(label) ? 'seven_day' : undefined)
+/**
+ * โควตาทั้งบัญชีตอนนี้จากแอป desktop รวมที่ใช้จาก session อื่น
+ * ($.session.usage มีแค่ตัวเลขจากคำตอบล่าสุดของ session นี้); undefined = ถามไม่ได้
+ */
+async function liveLimits($: EngineInterface): Promise<LimitSnap[] | undefined> {
+  const res = await callApp($, 'get_usage')
+  if (!res || res.isError) return undefined
+  try {
+    const { plan } = JSON.parse(res.text) as { plan?: { status?: string; windows?: { label?: unknown; percentUsed?: unknown; resetsAt?: unknown }[] } }
+    if (plan?.status !== 'ok') return undefined
+    const limits = (plan.windows ?? []).flatMap(w => {
+      const kind = appLimitKind(String(w.label))
+      return kind && typeof w.percentUsed === 'number'
+        ? [{ kind, percent: w.percentUsed, resetsAt: typeof w.resetsAt === 'string' ? w.resetsAt : undefined }]
+        : []
+    })
+    return limits.length > 0 ? limits : undefined
+  } catch {
+    return undefined
+  }
+}
+async function reload($: EngineInterface) {
+  // เช็กกับเปลี่ยนในคำสั่งเดียว: กดรัวแล้วไม่ถามแอปซ้อน
+  let isBusy = false
+  await update($, reloadAtom, r => ((isBusy = r.isLoading) ? r : { isLoading: true }))
+  if (isBusy) return
+  let next: Partial<ReloadState> = { note: 'โหลดตัวเลขใหม่ไม่ได้' }
+  try {
+    // อย่างน้อยครึ่งวินาที: แอปตอบเร็วแล้วจะไม่เห็นว่ากดติด
+    const [live] = await Promise.all([liveLimits($), $.clock.sleep(500).catch(() => undefined)])
+    await refreshUsage($, live)
+    const at = await $.clock.now()
+    await update($, tickAtom, () => at)
+    next = live ? {} : { note: 'ดึงโควตาสดจากแอปไม่ได้ ตัวเลขนี้มาจากคำตอบล่าสุดใน session นี้' }
+  } catch {
+    // ใช้ข้อความด้านบน
+  } finally {
+    await update($, reloadAtom, r => ({ ...r, ...next, isLoading: false }))
+  }
+}
+
 // ---------- register ----------
 
 /** นับรอบที่แผงวาดจริง (ไม่นับรอบที่คืนภาพเดิมจาก cache) */
@@ -738,6 +786,8 @@ export const register: Register = on => {
     if (Array.isArray(storedModels)) await update($, modelUsageAtom, () => storedModels as ModelDay[])
     await update($, sessionModelsAtom, () => [])
     await update($, dedupedAtom, () => 0)
+    // โหลด mod ใหม่กลางการกด reload: ไม่ให้ค้างหมุน
+    await update($, reloadAtom, () => ({ isLoading: false }))
     inflight = []
     sessionStartedAt = await $.clock.now()
     // โหลดใหม่ = engine ปิด child ตัวเก่าไปแล้ว
@@ -1138,6 +1188,7 @@ export const register: Register = on => {
     const runs = await read($, runsAtom)
     const usage = await read($, usageAtom)
     const notice = await read($, noticeAtom)
+    const reloading = await read($, reloadAtom)
     const deduped = await read($, dedupedAtom)
     const storedDays = await read($, modelUsageAtom)
     const sessionDays = await read($, sessionModelsAtom)
@@ -1154,7 +1205,7 @@ export const register: Register = on => {
     }
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
-    const key = JSON.stringify([e.surface, cols, fill, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, deduped, storedDays, sessionDays, tick, sessionId])
+    const key = JSON.stringify([e.surface, cols, fill, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, reloading, deduped, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
     const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn, small, tiny, canSize } = widgets(els, e.surface, ++paneDraws)
     // rich = วาดรูปได้; terminal ใช้ตัวอักษรแทน
@@ -1564,6 +1615,7 @@ export const register: Register = on => {
           ) : (
             <Box flexDirection="row" alignItems="center" gap={1}>
               {switchBtn('master', cfg.enabled, cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () => setConfig($, { enabled: !cfg.enabled }))}
+              {iconBtn('reload', reloading.isLoading ? 'กำลังโหลด' : 'โหลดตัวเลขใหม่', reloadSvg(reloading.isLoading), async () => void reload($))}
               {iconBtn('settings', 'ตั้งค่า', ICON_GEAR, async () => {
                 await pullStore($).catch(() => undefined)
                 await update($, tabAtom, (): Tab => 'settings')
@@ -1574,6 +1626,11 @@ export const register: Register = on => {
         {!isSettings && deduped > 0 ? (
           <Text {...dim} {...tiny}>
             กัน task ซ้ำแล้ว {deduped} ครั้งใน session นี้
+          </Text>
+        ) : null}
+        {!isSettings && reloading.note ? (
+          <Text {...dim} {...tiny}>
+            {reloading.note}
           </Text>
         ) : null}
         {!isSettings && notice ? <Text color="warning">⚠ {notice}</Text> : null}

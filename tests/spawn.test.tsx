@@ -1092,3 +1092,49 @@ test('Workflow (Ultracode): task มีชื่อตั้งแต่เร�
   expect(await shows('?')).toBe(false)
   await ui.unmount()
 })
+
+test('ปุ่ม reload: ดึงโควตาทั้งบัญชีจากแอป และบอกเมื่อดึงไม่ได้', async ($, on) => {
+  const now = Date.now()
+  let isAppGone = false
+  let asked = 0
+  on('mcp.call', async (_, e) => {
+    if (e.tool !== 'get_usage') return { value: { content: [{ type: 'text', text: '{}' }], isError: false } } as never
+    asked++
+    if (isAppGone) throw new Error('no app')
+    await new Promise(r => setTimeout(r, 20))
+    const plan = {
+      status: 'ok',
+      windows: [
+        { label: '5-hour limit', percentUsed: 47, resetsAt: new Date(now + 3_600_000).toISOString() },
+        { label: 'Weekly · all models', percentUsed: 81 },
+        { label: 'Weekly · Opus', percentUsed: 99 },
+      ],
+    }
+    return { value: { content: [{ type: 'text', text: JSON.stringify({ plan }) }], isError: false } } as never
+  })
+  on('session.usage', () => ({ value: { startedAt: now, rateLimits: [{ kind: 'five_hour', percentUsed: 12 }], context: { window: 200_000, tokens: 50_000, percent: 25 } } }) as never)
+  on('clock.now', () => ({ value: now }))
+  on('clock.sleep', () => ({ value: undefined }) as never)
+  await started($, on, {})
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const has = async (text: RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+  const label = async () => nameOf(await ui.find({ type: 'Button', key: 'reload' }))
+  expect(await has(/^12%$/)).toBe(true)
+
+  // กดซ้ำระหว่างโหลด: ไม่ถามแอปซ้ำ
+  await Promise.all([ui.press({ key: 'reload' }), ui.press({ key: 'reload' })])
+  expect(await label()).toBe('โหลดตัวเลขใหม่')
+  expect(await has(/^47%$/)).toBe(true)
+  expect(await has(/^81%$/)).toBe(true)
+  expect(await has(/^25%$/)).toBe(true)
+  expect(await has(/^99%$/)).toBe(false)
+  expect(await has(/ดึงโควตาสดจากแอปไม่ได้/)).toBe(false)
+  expect(asked).toBe(1)
+
+  isAppGone = true
+  await ui.press({ key: 'reload' })
+  expect(await label()).toBe('โหลดตัวเลขใหม่')
+  expect(await has(/^12%$/)).toBe(true)
+  expect(await has(/ดึงโควตาสดจากแอปไม่ได้/)).toBe(true)
+  await ui.unmount()
+})
