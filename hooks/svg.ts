@@ -7,10 +7,15 @@ const XMLNS = 'xmlns="http://www.w3.org/2000/svg"'
 const TRACK = 'rgba(135,142,152,0.3)'
 const GRAY = '#878787'
 const GREEN = '#22c55e'
+const RED = '#ef4444'
 
-const strokeIcon = (d: string) =>
-  `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="${GRAY}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`
+const strokeIcon = (d: string, color = GRAY) =>
+  `<svg ${XMLNS} width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="${color}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`
 export const ICON_BACK = strokeIcon('<path d="M15 9H3M8 4L3 9l5 5"/>')
+export const ICON_OPEN = strokeIcon('<path d="M7 5l4 4-4 4"/>')
+/** รูปเดียวกับปุ่ม "งานเบื้องหลัง" ของแอป */
+export const ICON_APP = strokeIcon('<path d="M6.5 4.5L11 9l-4.5 4.5L2 9zM11.5 4.5L16 9l-4.5 4.5"/>')
+export const ICON_CLEAR = strokeIcon('<path d="M3 5h12M7 5V3h4v2M4.6 5l.7 10h7.4l.7-10M7.6 8v4.4M10.4 8v4.4"/>', RED)
 export const ICON_GEAR = strokeIcon(
   `<circle cx="9" cy="9" r="2.2"/><circle cx="9" cy="9" r="5.2"/><path d="${Array.from({ length: 8 }, (_, i) => {
     const [x, y] = [Math.cos((i * Math.PI) / 4), Math.sin((i * Math.PI) / 4)]
@@ -240,7 +245,7 @@ export function meterSvg(isLive: boolean): string {
   return `<svg ${XMLNS} width="22" height="18" viewBox="0 0 22 18">${css}<rect width="22" height="18" rx="3" fill="#2A2621"/>${levels.join('')}${gaps}</svg>`
 }
 
-const REMOTE_COLOR: Record<RemoteState['status'], string> = { off: GRAY, starting: '#f59e0b', on: GREEN, error: '#ef4444' }
+const REMOTE_COLOR: Record<RemoteState['status'], string> = { off: GRAY, starting: '#f59e0b', on: GREEN, error: RED }
 /** icon Remote control: ปิด = เทามีขีดทับ, กำลังเปิด = ส้ม, เปิด = เขียว, เปิดไม่ได้ = แดงมีขีดทับ */
 export function remoteSvg(status: RemoteState['status']): string {
   const laptop = '<path d="M6 15V7.5A2 2 0 0 1 8 5.5h8a2 2 0 0 1 2 2V15"/><path d="M3.5 15h17v1.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>'

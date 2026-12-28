@@ -6,6 +6,7 @@ import type {
   DelegationMode,
   EffortChoice,
   LimitSnap,
+  LogItem,
   ModelChoice,
   ModelDay,
   QuotaKey,
@@ -14,14 +15,19 @@ import type {
   RoleRule,
   Run,
   Tab,
+  TaskLog,
   Tokens,
   ReloadState,
   UsageSnap,
 } from '../types'
 import { duplicateReason, findDuplicate, taskKey } from './dedupe'
+import { MAX_LOG_ITEMS, latestItems, logItems, textItem, toolItem, toolLabel } from './log'
 import {
+  ICON_APP,
   ICON_BACK,
+  ICON_CLEAR,
   ICON_GEAR,
+  ICON_OPEN,
   QUOTA_COLORS,
   barSvg,
   chevronSvg,
@@ -43,13 +49,15 @@ import type { Stage } from './svg'
 
 const PANE = 'subagent-control'
 // release.sh เขียนเลขนี้ให้ตรงกับ .claude-plugin/plugin.json ทุกครั้งที่ปล่อย
-const VERSION = '1.0.3'
+const VERSION = '1.0.4'
 const TITLE = 'sub-agents'
 const AGENT_PREFIX = 'subagent-control:'
 const MAX_RUNS = 500
 const MAX_MODEL_DAYS = 400
 /** จำนวนงานที่จบแล้วที่แสดงในหน้าหลัก */
 const MAX_ENDED = 15
+/** ขั้นล่าสุดที่หน้าดู task แสดงก่อนกดดูทั้งหมด: พอดีหนึ่งจอ */
+const RECENT_STEPS = 6
 const STALE_MS = 2 * 60 * 60 * 1000
 
 // ---------- roles ----------
@@ -142,6 +150,11 @@ const colorNoteAtom = atom({ plugin: 'subagent-control', key: 'colorNote' } as c
 const noClientAtom = atom({ plugin: 'subagent-control', key: 'noClient' } as const, false)
 const remoteAtom = atom({ plugin: 'subagent-control', key: 'remote' } as const, { status: 'off' } as RemoteState)
 const reloadAtom = atom({ plugin: 'subagent-control', key: 'reload' } as const, { isLoading: false } as ReloadState)
+const taskAtom = atom({ plugin: 'subagent-control', key: 'task' } as const, '')
+const NO_LOG: TaskLog = { agentId: '', status: 'none', items: [], isCut: false }
+const logAtom = atom({ plugin: 'subagent-control', key: 'log' } as const, NO_LOG)
+const allStepsAtom = atom({ plugin: 'subagent-control', key: 'allSteps' } as const, false)
+const endedAtom = atom({ plugin: 'subagent-control', key: 'ended' } as const, true)
 const paneOpenAtom = atom({ plugin: 'subagent-control', key: 'paneOpen' } as const, false)
 const configAtom = atom({ plugin: 'subagent-control', key: 'config' } as const, DEFAULT_CONFIG, {
   shape: 'config-4',
@@ -438,6 +451,83 @@ async function putRun($: EngineInterface, id: string, fn: (r: Run | undefined) =
   })
   const run = runs.find(r => r.agentId === id)
   if (run) await mutateStore($, 'runs-2', s => upsertRun(listOf<Run>(s), run))
+}
+
+// ---------- ดูการทำงานของ task ----------
+
+/** engine อ่านบทสนทนาของ agent ที่ workflow สั่งให้ไม่ได้: จดเองจากแต่ละ step (หายเมื่อโหลด mod ใหม่) */
+const steps = new Map<string, LogItem[][]>()
+const MAX_STEP_AGENTS = 60
+function recordStep(id: string, items: LogItem[], isFirst = false) {
+  if (items.length === 0) return
+  const list = steps.get(id) ?? []
+  // ใส่ใหม่ท้ายสุด: ตอนเต็มจะทิ้งตัวที่ไม่ได้ทำอะไรนานที่สุด ไม่ใช่ตัวที่ยังทำอยู่
+  steps.delete(id)
+  steps.set(id, isFirst ? [items, ...list] : [...list, items].slice(-MAX_LOG_ITEMS))
+  if (steps.size > MAX_STEP_AGENTS) steps.delete(steps.keys().next().value!)
+}
+let isLogBusy = false
+let isLogStale = false
+let logAt = 0
+/** ถูกเรียกระหว่างที่อ่านอยู่: อ่านอีกรอบเมื่อเสร็จ ไม่งั้นหน้าจะค้างข้อมูลก่อนจบ หรือค้าง "กำลังโหลด" เมื่อเปลี่ยน task */
+async function loadLog($: EngineInterface) {
+  isLogStale = true
+  if (isLogBusy) return
+  isLogBusy = true
+  try {
+    while (isLogStale) {
+      isLogStale = false
+      await loadLogOnce($)
+    }
+  } finally {
+    isLogBusy = false
+  }
+}
+/** อ่านการทำงานของ task ที่เปิดดูอยู่ใหม่; เขียนเฉพาะเมื่อเปลี่ยน แผงจะได้ไม่วาดซ้ำ */
+async function loadLogOnce($: EngineInterface) {
+  const id = await read($, taskAtom)
+  if (id === '') return
+  const run = (await read($, runsAtom)).find(r => r.agentId === id)
+  const live = run !== undefined && isLive(run, await $.clock.now())
+  const found = await $.session.messages({ agentId: id, last: MAX_LOG_ITEMS }).catch(() => undefined)
+  let items: LogItem[] = []
+  let isCut = false
+  if (Array.isArray(found) && found.length > 0) {
+    items = logItems(found, live)
+    isCut = found.length >= MAX_LOG_ITEMS
+  } else {
+    const own = steps.get(id) ?? []
+    items = own.flatMap((step, i) => step.map(x => (live && i === own.length - 1 && x.kind === 'tool' ? { ...x, state: 'running' as const } : x)))
+    isCut = own.length >= MAX_LOG_ITEMS
+  }
+  const shown = latestItems(items)
+  const log: TaskLog = {
+    agentId: id,
+    status: items.length > 0 ? 'ready' : 'none',
+    items: shown,
+    isCut: isCut || items.length > shown.length,
+  }
+  // ระหว่างอ่านผู้ใช้อาจเปิด task อื่นไปแล้ว
+  if ((await read($, taskAtom)) === id && JSON.stringify(await read($, logAtom)) !== JSON.stringify(log)) await update($, logAtom, () => log)
+}
+async function openTask($: EngineInterface, id: string) {
+  await update($, logAtom, (): TaskLog => ({ ...NO_LOG, agentId: id, status: 'loading' }))
+  await update($, allStepsAtom, () => false)
+  await update($, taskAtom, () => id)
+  // เปิดจากรายการที่เลื่อนลงมาแล้ว: ให้เห็นหัวหน้าใหม่
+  await $.ui.scroll({ in: PANE, to: 'start' }).catch(() => undefined)
+  await loadLog($)
+}
+/** แอปเปิดได้แค่แผงรวม เลือก task ให้ไม่ได้ */
+async function openAppTasks($: EngineInterface) {
+  const res = await $.mcp.call('ccd_view', 'show_pane', { pane: 'tasks' }).catch(() => undefined)
+  if (res === undefined || res.isError) $.ui.toast('เปิดงานเบื้องหลังจากแผงนี้ไม่ได้ ให้เปิดจากเมนูของแอป')
+}
+/** เอา task ที่จบแล้วออกจากรายการ; ประวัติยังอยู่ ยอด token และการกันงานซ้ำจึงไม่เปลี่ยน */
+async function clearRuns($: EngineInterface, ids: string[]) {
+  const clear = (list: Run[]) => list.map(r => (ids.includes(r.agentId) ? { ...r, cleared: true as const } : r))
+  await update($, runsAtom, clear)
+  await mutateStore($, 'runs-2', s => clear(listOf<Run>(s)))
 }
 function upsertRun(list: Run[], run: Run): Run[] {
   const has = list.some(r => r.agentId === run.agentId)
@@ -786,6 +876,7 @@ export const register: Register = on => {
     if (Array.isArray(storedModels)) await update($, modelUsageAtom, () => storedModels as ModelDay[])
     await update($, sessionModelsAtom, () => [])
     await update($, dedupedAtom, () => 0)
+    await update($, taskAtom, () => '')
     // โหลด mod ใหม่กลางการกด reload: ไม่ให้ค้างหมุน
     await update($, reloadAtom, () => ({ isLoading: false }))
     inflight = []
@@ -814,6 +905,12 @@ export const register: Register = on => {
         if (at - scrolledAt < 1000) return
         // ไม่มีงานก็ขยับนาทีละครั้ง: เวลาถึงรีเซ็ตและยอดวันนี้จะได้ไม่ค้าง
         if ((await read($, runsAtom)).some(r => isLive(r, at)) || at - (await read($, tickAtom)) >= 60_000) await update($, tickAtom, () => at)
+        // เปิดดู task อยู่: อ่านต่อทุก 2 วินาทีจนกว่าจะจบ
+        const viewed = await read($, taskAtom)
+        if (viewed !== '' && at - logAt >= 2000 && (await read($, runsAtom)).some(r => r.agentId === viewed && isLive(r, at))) {
+          logAt = at
+          await loadLog($)
+        }
       })()
     })
     $.clock.every(5000, () => {
@@ -849,6 +946,7 @@ export const register: Register = on => {
   // /clear และ /resume เปลี่ยน session โดยไม่มี session.start: เริ่มนับ thread หลักใหม่ให้ตรงกับ session id
   on('session.end', async ($, e, next) => {
     await update($, sessionModelsAtom, () => [])
+    await update($, taskAtom, () => '')
     return next(e)
   })
 
@@ -958,6 +1056,7 @@ export const register: Register = on => {
       const agentId = res.agentId
       // background = รันนอกเครื่อง: engine ไม่บอกตอนจบ ถ้าจดไว้จะค้างว่ากำลังทำ
       if (res.deny === undefined && agentId !== undefined && !e.background) {
+        recordStep(agentId, textItem('prompt', e.prompt), true)
         const name = { role: roleOf(e.subagentType) ?? 'other', type: e.subagentType, description: shortName(e.description), workflow: true as const }
         await putRun($, agentId, found =>
           found
@@ -1049,9 +1148,11 @@ export const register: Register = on => {
     // ตัวที่จบไปแล้วแต่ถูกเรียกให้ทำต่อ กลับมานับว่ากำลังทำ
     if (id !== undefined && (await read($, runsAtom)).some(r => r.agentId === id && r.status !== 'running')) {
       const now = await $.clock.now()
-      await edit(r => ({ ...r, status: 'running', resumedAt: now, endedAt: undefined }))
+      await edit(r => ({ ...r, status: 'running', resumedAt: now, endedAt: undefined, cleared: undefined }))
     }
     const result = yield* next(e)
+    if (id !== undefined) recordStep(id, [...textItem('text', result.answer), ...result.toolUses.map(t => toolItem(t.name, t.input))])
+    if (id !== undefined && result.toolUses.length > 0) await edit(r => ({ ...r, steps: (r.steps ?? 0) + result.toolUses.length }))
     const u = result.usage
     if (id !== undefined && u) {
       const effort = e.effort === undefined ? undefined : String(e.effort)
@@ -1096,8 +1197,10 @@ export const register: Register = on => {
         durationMs: r.durationMs + e.durationMs,
         endedAt: now,
         status,
+        cleared: undefined,
       }
     })
+    if ((await read($, taskAtom)) === id) await loadLog($)
     return result
   })
 
@@ -1190,6 +1293,10 @@ export const register: Register = on => {
     const notice = await read($, noticeAtom)
     const reloading = await read($, reloadAtom)
     const deduped = await read($, dedupedAtom)
+    const viewed = await read($, taskAtom)
+    const log = await read($, logAtom)
+    const isEndedOpen = await read($, endedAtom)
+    const isAllSteps = await read($, allStepsAtom)
     const storedDays = await read($, modelUsageAtom)
     const sessionDays = await read($, sessionModelsAtom)
     const tick = await read($, tickAtom)
@@ -1205,13 +1312,14 @@ export const register: Register = on => {
     }
     // engine ขอวาดใหม่ทุกครั้งที่เลื่อน: ส่งรูปชุดใหม่กลางคันทำให้แอป desktop เด้ง จึงคืนภาพเดิมถ้าไม่มีอะไรเปลี่ยน
     // เทียบเนื้อข้อมูล เพราะ read คืนสำเนาใหม่ทุกครั้ง
-    const key = JSON.stringify([e.surface, cols, fill, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, reloading, deduped, storedDays, sessionDays, tick, sessionId])
+    const key = JSON.stringify([e.surface, cols, fill, tab, more, picker, colorNote, noClient, cfg, runs, usage, notice, reloading, deduped, viewed, log, isEndedOpen, isAllSteps, storedDays, sessionDays, tick, sessionId])
     if (drawn?.key === key) return drawn.tree
     const { Svg, svg, canIcon, bareBtn, iconBtn, switchBtn, small, tiny, canSize } = widgets(els, e.surface, ++paneDraws)
     // rich = วาดรูปได้; terminal ใช้ตัวอักษรแทน
     const rich = Svg !== undefined
     // Client = ชิ้นที่รับการชี้และลากเมาส์เองได้ มีเฉพาะแอป desktop
     const Client = e.surface === 'desktop' && canIcon && canSize && !noClient && 'Client' in els ? els.Client : undefined
+    const Markdown = e.surface !== 'terminal' && 'Markdown' in els ? els.Markdown : undefined
     const now = await $.clock.now()
     const dim = { dimColor: true as const }
     const xs = rich && canSize ? 'xs' : 0
@@ -1291,6 +1399,58 @@ export const register: Register = on => {
     )
     const tokens = (n: number) => `${fmtTok(n)} tokens`
 
+    /** isButton = แถวในรายการ กดเพื่อดูการทำงาน */
+    const taskRow = (r: Run, isOn: boolean, isButton = true) => {
+      const st = r.status === 'running' && !isOn ? 'unknown' : r.status
+      const [mark, color] = TASK_MARK[st]
+      const px = isOn ? 32 : 26
+      const time = fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))
+      const open = () => openTask($, r.agentId)
+      // พื้นหลังตอนชี้ครอบพอดีกับเนื้อหา: เว้นข้างในไม่ให้เบียดข้อความ และเว้นข้างนอกไม่ให้ชนเส้นคั่น (task ที่จบแล้วไม่มีเส้นคั่น แถวจึงติดกัน)
+      const isCard = isButton && canIcon && e.surface === 'desktop' // surface อื่นวาดปุ่มแบบนี้เหลือแค่ชื่อปุ่ม
+      const pad = isCard && canSize ? { paddingX: 'sm' as const, paddingY: isOn ? ('sm' as const) : ('xs' as const) } : { paddingY: isOn ? (xs as 'xs' | 0) : (0 as const) }
+      const row = (
+        <Box flexDirection="row" alignItems={rich ? 'center' : 'flex-start'} gap={1} {...pad}>
+          <Box width={rich ? 4 : 1} flexShrink={0} justifyContent="center">
+            {svg(claudeSvg(st, stageOf(r.role)), STATUS_LABEL[st], px, Math.round((px * 29) / 31)) ?? <Text color={color}>{mark}</Text>}
+          </Box>
+          <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+            {isButton && !isCard ? (
+              <Button key={`run:${r.agentId}`} plain onPress={open}>
+                {runName(r)}
+              </Button>
+            ) : (
+              <Text bold={isOn} {...small}>
+                {runName(r)}
+              </Text>
+            )}
+            <Text {...tiny}>
+              {isOn ? <Text {...dim}>{roleLabel(r)}</Text> : <Text color={color}>{STATUS_LABEL[st]}</Text>}
+              <Text {...dim}>
+                {' '}
+                · {modelName(r.model)} · {time}
+              </Text>
+            </Text>
+          </Box>
+          <Box flexDirection="column" alignItems="flex-end" flexShrink={0}>
+            <Text bold {...small}>
+              {fmtTok(totalTok(r))}
+            </Text>
+            <Text {...dim} {...tiny}>
+              tokens
+            </Text>
+          </Box>
+          {isCard ? svg(ICON_OPEN, '', 14, 14) : null}
+        </Box>
+      )
+      if (!isCard) return row
+      return (
+        <Box key={`row:${r.agentId}`} flexDirection="column" paddingY={isOn ? xs : 0}>
+          {bareBtn(`run:${r.agentId}`, `ดูการทำงานของ ${runName(r)}`, open, row)}
+        </Box>
+      )
+    }
+
     // ----- หน้าหลัก: โควตา, token ของ session, งาน -----
 
     const mainPage = () => {
@@ -1307,45 +1467,17 @@ export const register: Register = on => {
       // แสดงของ session นี้เท่านั้น; ตัวที่ยังทำอยู่แสดงต่อแม้ /clear แล้ว; งานที่ถูกบล็อก (ประวัติเก่า) ไม่แสดง
       const tasks = runs.filter(r => r.status !== 'denied' && (r.sessionId === sessionId || isLive(r, now))).reverse()
       const live = tasks.filter(r => isLive(r, now))
-      const ended = tasks.filter(r => !isLive(r, now))
+      const ended = tasks.filter(r => !isLive(r, now) && !r.cleared)
+      const toggleEnded = () => update($, endedAtom, v => !v)
+      const endedTitle = !isEndedOpen
+        ? `task ที่จบแล้ว (${ended.length})`
+        : ended.length > MAX_ENDED
+          ? `task ที่จบแล้ว (ล่าสุด ${MAX_ENDED} จาก ${ended.length})`
+          : 'task ที่จบแล้ว'
       const used = (list: Run[]) => tokens(list.reduce((n, r) => n + totalTok(r), 0))
       const models = tokensByModel(sessionDays, runs.filter(r => r.sessionId === sessionId))
         .map(([name, value]) => ({ name, value, color: modelColor(name) }))
         .filter(m => m.value > 0)
-
-      const taskRow = (r: Run, isOn: boolean) => {
-        const st = r.status === 'running' && !isOn ? 'unknown' : r.status
-        const [mark, color] = TASK_MARK[st]
-        const px = isOn ? 32 : 26
-        const time = fmtDur(r.durationMs + (isOn ? now - roundStart(r) : 0))
-        return (
-          <Box key={`run:${r.agentId}`} flexDirection="row" alignItems={rich ? 'center' : 'flex-start'} gap={1} paddingY={isOn ? xs : 0}>
-            <Box width={rich ? 4 : 1} flexShrink={0} justifyContent="center">
-              {svg(claudeSvg(st, stageOf(r.role)), STATUS_LABEL[st], px, Math.round((px * 29) / 31)) ?? <Text color={color}>{mark}</Text>}
-            </Box>
-            <Box flexDirection="column" flexGrow={1} flexShrink={1}>
-              <Text bold={isOn} {...small}>
-                {runName(r)}
-              </Text>
-              <Text {...tiny}>
-                {isOn ? <Text {...dim}>{roleLabel(r)}</Text> : <Text color={color}>{STATUS_LABEL[st]}</Text>}
-                <Text {...dim}>
-                  {' '}
-                  · {modelName(r.model)} · {time}
-                </Text>
-              </Text>
-            </Box>
-            <Box flexDirection="column" alignItems="flex-end" flexShrink={0}>
-              <Text bold {...small}>
-                {fmtTok(totalTok(r))}
-              </Text>
-              <Text {...dim} {...tiny}>
-                tokens
-              </Text>
-            </Box>
-          </Box>
-        )
-      }
 
       return [
         <Box key="quota" flexDirection="column" gap={xs}>
@@ -1395,9 +1527,26 @@ export const register: Register = on => {
         ),
         ended.length > 0 && (
           <Box key="ended" flexDirection="column" gap={xs}>
-            {heading(ended.length > MAX_ENDED ? `task ที่จบแล้ว (ล่าสุด ${MAX_ENDED} จาก ${ended.length})` : 'task ที่จบแล้ว', used(ended))}
-            {divider('line:ended')}
-            {ended.slice(0, MAX_ENDED).map(r => taskRow(r, false))}
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
+              {canIcon ? (
+                <Text bold {...small}>
+                  {endedTitle}
+                </Text>
+              ) : (
+                <Button key="ended" plain onPress={toggleEnded}>
+                  {`${isEndedOpen ? '▾' : '▸'} ${endedTitle}`}
+                </Button>
+              )}
+              <Box flexDirection="row" alignItems="center" gap={1} flexShrink={0}>
+                <Text {...dim} {...tiny}>
+                  {used(ended)}
+                </Text>
+                {iconBtn('clear', 'clear task ที่จบแล้ว', ICON_CLEAR, () => clearRuns($, ended.map(r => r.agentId)))}
+                {canIcon ? iconBtn('ended', isEndedOpen ? 'หุบ task ที่จบแล้ว' : 'กาง task ที่จบแล้ว', chevronSvg(isEndedOpen), toggleEnded) : null}
+              </Box>
+            </Box>
+            {isEndedOpen ? divider('line:ended') : null}
+            {isEndedOpen ? <Box flexDirection="column">{ended.slice(0, MAX_ENDED).map(r => taskRow(r, false))}</Box> : null}
           </Box>
         ),
         // กลางพื้นที่ที่เหลือด้านล่าง
@@ -1406,6 +1555,108 @@ export const register: Register = on => {
             <Text {...dim} {...small}>
               ไม่มี task ที่กำลังทำ
             </Text>
+          </Box>
+        ),
+      ]
+    }
+
+    // ----- หน้าดูการทำงานของ task -----
+
+    const taskPage = (r: Run) => {
+      const isOn = isLive(r, now)
+      const items = log.agentId === r.agentId ? log.items : []
+      const isLoading = log.agentId !== r.agentId || log.status === 'loading'
+      const prose = (text: string) => (Markdown ? <Markdown text={text} /> : <Text {...small}>{text}</Text>)
+      // ขั้น = การใช้เครื่องมือ 1 ครั้ง เรียงจากบนลงล่างตามที่ทำจริง ขั้นที่กำลังทำจึงอยู่ล่างสุดเสมอ
+      const prompt = items[0]?.kind === 'prompt' ? items[0] : undefined
+      const last = items.at(-1)
+      const answer = !isOn && last?.kind === 'text' ? last : undefined
+      const tools = items.filter(x => x.kind === 'tool')
+      // อ่านมาแค่ช่วงล่าสุด: นับเลขขั้นต่อจากของก่อนหน้า
+      const total = log.isCut ? Math.max(r.steps ?? 0, tools.length) : tools.length
+      const first = total - tools.length
+      const isDoing = tools.some(x => x.state === 'running')
+      const hidden = isAllSteps ? 0 : Math.max(0, tools.length - RECENT_STEPS)
+      const summary = !isOn ? `ทำไป ${total} ขั้น` : isDoing ? `กำลังทำขั้นที่ ${total}` : `ทำแล้ว ${total} ขั้น`
+      const current = { backgroundColor: 'userMessageBackground' as const, paddingX: 1 }
+      const step = (x: LogItem, n: number) => {
+        const isNow = x.state === 'running'
+        const [mark, color, state]: [string, Color, string] =
+          isNow ? ['●', 'suggestion', 'กำลังทำ'] : x.state === 'error' ? ['✗', 'error', 'ผิดพลาด'] : ['✓', 'success', '']
+        return (
+          <Box key={`step:${n}`} flexDirection="row" alignItems="flex-start" gap={1} paddingY={xs} {...(isNow ? current : { paddingX: 1 })}>
+            <Box width={3} flexShrink={0} justifyContent="flex-end">
+              <Text {...(isNow ? { bold: true } : dim)} {...small}>
+                {n}
+              </Text>
+            </Box>
+            <Text color={color} {...small}>
+              {mark}
+            </Text>
+            <Box flexDirection="column" flexGrow={1} flexShrink={1}>
+              <Text bold={isNow} {...small}>
+                {toolLabel(x.tool ?? '')}
+              </Text>
+              {x.text ? (
+                <Text {...dim} {...tiny}>
+                  {x.text}
+                </Text>
+              ) : null}
+            </Box>
+            {state ? (
+              <Text color={color} {...tiny}>
+                {state}
+              </Text>
+            ) : null}
+          </Box>
+        )
+      }
+      return [
+        <Box key="task" flexDirection="column">
+          {taskRow(r, isOn, false)}
+        </Box>,
+        items.length === 0 && (
+          <Text key="empty" {...dim} {...small}>
+            {isLoading ? 'กำลังโหลด' : isOn ? 'ยังไม่มีอะไรให้แสดง' : 'อ่านการทำงานของ task นี้ไม่ได้แล้ว'}
+          </Text>
+        ),
+        answer && (
+          <Box key="answer" flexDirection="column" gap={xs}>
+            {heading('คำตอบ')}
+            {prose(answer.text)}
+          </Box>
+        ),
+        items.length > 0 && (isOn || tools.length > 0) && (
+          <Box key="log" flexDirection="column" gap={xs}>
+            {heading('ขั้นตอน', summary)}
+            {hidden > 0 || isAllSteps ? (
+              <Button key="allSteps" plain onPress={() => update($, allStepsAtom, v => !v)}>
+                {isAllSteps ? 'แสดงเฉพาะขั้นล่าสุด' : `แสดงขั้นที่ ${first + 1}–${first + hidden}`}
+              </Button>
+            ) : null}
+            {isAllSteps && first > 0 ? (
+              <Text {...dim} {...tiny}>
+                ขั้นที่ 1–{first} เก่าเกินกว่าจะแสดง
+              </Text>
+            ) : null}
+            {rows('log', tools.slice(hidden).map((x, i) => step(x, first + hidden + i + 1)))}
+            {isOn && !isDoing ? (
+              <Box key="wait" flexDirection="row" gap={1} paddingY={xs} {...current}>
+                <Box width={3} flexShrink={0} />
+                <Text color="suggestion" {...small}>
+                  ●
+                </Text>
+                <Text bold {...small}>
+                  กำลังรอโมเดลตอบ
+                </Text>
+              </Box>
+            ) : null}
+          </Box>
+        ),
+        prompt && (
+          <Box key="prompt" flexDirection="column" gap={xs}>
+            {heading('คำสั่งที่ส่งให้ task')}
+            {prose(prompt.text)}
           </Box>
         ),
       ]
@@ -1599,19 +1850,40 @@ export const register: Register = on => {
     }
 
     const isSettings = tab === 'settings'
+    const task = isSettings || viewed === '' ? undefined : runs.find(r => r.agentId === viewed)
+    const isMain = !isSettings && task === undefined
     const head = (
       <Box key="head" flexDirection="column">
         <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap={1}>
           <Text>
-            {isSettings || canIcon ? null : <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>}
-            <Text bold>{isSettings ? 'ตั้งค่า' : 'sub-agents'}</Text>
+            {!isMain || canIcon ? null : <Text color={cfg.enabled ? 'success' : 'inactive'}>{cfg.enabled ? '● ' : '○ '}</Text>}
+            <Text bold>{isSettings ? 'ตั้งค่า' : task ? 'task' : 'sub-agents'}</Text>
             <Text {...dim} {...small}>
               {' '}
-              {isSettings ? `v${VERSION}` : cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}
+              {isSettings ? `v${VERSION}` : task ? '' : cfg.enabled ? 'ใช้งานอยู่' : 'ปิดอยู่'}
             </Text>
           </Text>
-          {isSettings ? (
-            iconBtn('back', 'กลับ', ICON_BACK, () => update($, tabAtom, (): Tab => 'main'))
+          {!isMain ? (
+            <Box flexDirection="row" alignItems="center" gap={1}>
+              {task && e.surface === 'desktop' ? (
+                canIcon ? (
+                  bareBtn('appTasks', 'เปิดงานเบื้องหลังของแอป', () => openAppTasks($), (
+                    <Box flexDirection="row" alignItems="center" gap={1} {...(canSize ? { paddingX: 'sm' as const, paddingY: 'xs' as const } : {})}>
+                      {svg(ICON_APP, '', 16, 16)}
+                      <Text {...small}>งานเบื้องหลัง</Text>
+                    </Box>
+                  ))
+                ) : (
+                  <Button key="appTasks" variant="secondary" onPress={() => openAppTasks($)}>
+                    งานเบื้องหลัง
+                  </Button>
+                )
+              ) : null}
+              {iconBtn('back', 'กลับ', ICON_BACK, async () => {
+                await update($, taskAtom, () => '')
+                await update($, tabAtom, (): Tab => 'main')
+              })}
+            </Box>
           ) : (
             <Box flexDirection="row" alignItems="center" gap={1}>
               {switchBtn('master', cfg.enabled, cfg.enabled ? 'ปิด sub-agents' : 'เปิด sub-agents', () => setConfig($, { enabled: !cfg.enabled }))}
@@ -1623,23 +1895,23 @@ export const register: Register = on => {
             </Box>
           )}
         </Box>
-        {!isSettings && deduped > 0 ? (
+        {isMain && deduped > 0 ? (
           <Text {...dim} {...tiny}>
             กัน task ซ้ำแล้ว {deduped} ครั้งใน session นี้
           </Text>
         ) : null}
-        {!isSettings && reloading.note ? (
+        {isMain && reloading.note ? (
           <Text {...dim} {...tiny}>
             {reloading.note}
           </Text>
         ) : null}
-        {!isSettings && notice ? <Text color="warning">⚠ {notice}</Text> : null}
+        {isMain && notice ? <Text color="warning">⚠ {notice}</Text> : null}
       </Box>
     )
     const page = (
-      <Box flexDirection="column" flexShrink={0} gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })} {...(fill > 0 && !isSettings ? { minHeight: fill } : {})}>
+      <Box flexDirection="column" flexShrink={0} gap={rich && canSize ? 'sm' : 1} {...(rich ? { width: '100%' as const } : { paddingX: 1 })} {...(fill > 0 && isMain ? { minHeight: fill } : {})}>
         {head}
-        {isSettings ? settingsPage() : mainPage()}
+        {isSettings ? settingsPage() : task ? taskPage(task) : mainPage()}
       </Box>
     )
     // แอป desktop วาดแผงใหม่ทุกแถวที่เลื่อนผ่าน และถ้าเคยกดในแผงจะโฟกัสกล่องนอกสุดซ้ำทุกครั้งที่วาด หน้าจึงเด้ง

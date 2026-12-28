@@ -65,6 +65,10 @@ export type Run = Tokens & {
   durationMs: number
   /** คำสำคัญของงาน (description + ไฟล์ใน prompt) ไว้เทียบงานซ้ำ */
   key?: string[]
+  /** จำนวนขั้น (ครั้งที่ใช้เครื่องมือ) ทั้งหมด; ประวัติเก่าไม่มี */
+  steps?: number
+  /** ผู้ใช้กด clear แล้ว: ไม่แสดงในรายการ แต่ token ยังนับ */
+  cleared?: true
   /** token ของ turn ที่ยังไม่จบ; จบแล้วย้ายเข้ายอดรวม */
   pending?: Tokens
 }
@@ -82,6 +86,11 @@ export type UsageSnap = {
 
 /** ปุ่ม reload; note = ทำไมตัวเลขไม่สด */
 export type ReloadState = { isLoading: boolean; note?: string }
+
+/** 1 บรรทัดในหน้าดูการทำงานของ task; prompt = คำสั่งที่ส่งให้ agent, text = ข้อความที่ agent ตอบ */
+export type LogItem = { kind: 'prompt' | 'text' | 'tool'; text: string; tool?: string; state?: 'running' | 'error' }
+/** การทำงานของ task ที่เปิดดูอยู่ (เก่าไปใหม่); isCut = มีรายการก่อนหน้าที่ไม่ได้แสดง */
+export type TaskLog = { agentId: string; status: 'loading' | 'ready' | 'none'; items: LogItem[]; isCut: boolean }
 
 /** token ของ thread หลักแยกตาม model (รายวัน; at = เที่ยงคืนของวันนั้น) */
 export type ModelDay = Tokens & {
@@ -105,6 +114,13 @@ declare module 'claude-code' {
       remote: RemoteState
       reload: ReloadState
       paneOpen: boolean
+      /** agentId ของ task ที่เปิดดูอยู่; '' = หน้าหลัก */
+      task: string
+      log: TaskLog
+      /** หน้าดู task แสดงทุกขั้น ไม่ใช่แค่ช่วงล่าสุด */
+      allSteps: boolean
+      /** รายการ task ที่จบแล้วกางอยู่ */
+      ended: boolean
       notice: string
       deduped: number
       tick: number

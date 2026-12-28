@@ -706,11 +706,14 @@ test('Tasks: แสดงเฉพาะงานของ session นี้ แ
   await $.agent.spawn(spawnArgs('general-purpose', 'เขียนคู่มือ'))
   for (const surface of ['desktop', 'terminal'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
-    expect(await ui.find({ type: 'Text', text: /งานของเรา/ })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: /เขียนคู่มือ/ })).toBeDefined()
+    // terminal วาดชื่อ task เป็นป้ายปุ่ม, desktop เป็นข้อความในปุ่ม
+    const named = surface === 'terminal' ? 'Button' : 'Text'
+    expect(await ui.find({ type: named, text: /งานของเรา/ })).toBeDefined()
+    expect(await ui.find({ type: named, text: /เขียนคู่มือ/ })).toBeDefined()
     expect(await ui.find({ type: 'Text', text: /งานอีก session|งานก่อนอัปเดต/ })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', text: /งานอีก session|งานก่อนอัปเดต/ })).toBeUndefined()
     expect(await ui.find({ type: 'Text', text: 'กำลังทำ 1 task' })).toBeDefined()
-    expect(await ui.find({ type: 'Text', text: 'task ที่จบแล้ว' })).toBeDefined()
+    expect(await ui.find({ type: named, text: surface === 'terminal' ? '▾ task ที่จบแล้ว' : 'task ที่จบแล้ว' })).toBeDefined()
     await ui.unmount()
   }
   // ประวัติของ session อื่นยังอยู่ครบ
@@ -1136,5 +1139,253 @@ test('ปุ่ม reload: ดึงโควตาทั้งบัญชี�
   expect(await label()).toBe('โหลดตัวเลขใหม่')
   expect(await has(/^12%$/)).toBe(true)
   expect(await has(/ดึงโควตาสดจากแอปไม่ได้/)).toBe(true)
+  await ui.unmount()
+})
+
+test('ดูการทำงานของ task: กดแถวแล้วเห็นคำสั่ง ข้อความ และเครื่องมือ ใหม่อยู่บน แล้วกดกลับได้', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  const asked: { agentId?: string; last?: number }[] = []
+  const use = (id: string, tool: string, input: Record<string, unknown>, outcome: object = {}) => ({ tool_use_id: id, tool, input, ...outcome })
+  on('session.messages', (_, e) => {
+    asked.push(e as never)
+    return {
+      value: [
+        { role: 'user', text: '<system-reminder>\nกฎลับของระบบ\n</system-reminder>\nอ่านไฟล์ parser', toolUses: [] },
+        {
+          role: 'assistant',
+          text: 'กำลังไล่ดูโค้ด',
+          toolUses: [
+            use('t1', 'Read', { file_path: '/repo/app/src/parser.ts' }, { text: 'ok' }),
+            use('t2', 'Grep', { pattern: 'parseLine' }, { text: 'boom', isError: true }),
+            use('t3', 'Bash', { command: 'npm test' }),
+          ],
+        },
+        { role: 'user', text: '<system-reminder>\nกฎลับอีกข้อ\n</system-reminder>', toolUses: [] },
+      ],
+    } as never
+  })
+  await started($, on, {})
+  await $.agent.spawn(spawnArgs('general-purpose', 'alpha parser'))
+
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const has = async (text: string | RegExp, type = 'Text') => (await ui.find({ type, text })) !== undefined
+    const all = async (text: RegExp) => (await ui.findAll({ type: 'Text', text })).map(x => x.text)
+    // terminal ไม่มี Markdown
+    const body = surface === 'desktop' ? 'Markdown' : 'Text'
+    expect(await ui.find({ type: 'Button', key: 'back' })).toBeUndefined()
+
+    await ui.press({ key: 'run:a1' })
+    expect(asked.at(-1)).toMatchObject({ agentId: 'a1', last: 60 })
+    expect(await has('alpha parser')).toBe(true)
+    expect(await has('อ่านไฟล์ parser', body)).toBe(true)
+    expect(await ui.find({ text: /กฎลับ|system-reminder/ })).toBeUndefined()
+    expect(await has('src/parser.ts')).toBe(true)
+    expect(await has('parseLine')).toBe(true)
+    expect(await has('npm test')).toBe(true)
+    expect(await has('ผิดพลาด')).toBe(true)
+    expect(await has('กำลังทำ')).toBe(true)
+    expect(await has('กำลังทำขั้นที่ 3')).toBe(true)
+    // มีเลขขั้น เรียงจากบนลงล่างตามที่ทำจริง ตัวที่กำลังทำอยู่ล่างสุดและเป็นตัวหนา
+    expect(await all(/^[123]$/)).toEqual(['1', '2', '3'])
+    const tools = await ui.findAll({ type: 'Text', text: /^(อ่านไฟล์|ค้นหาในไฟล์|รันคำสั่ง)$/ })
+    expect(tools.map(x => x.text)).toEqual(['อ่านไฟล์', 'ค้นหาในไฟล์', 'รันคำสั่ง'])
+    expect(tools.map(x => Boolean(x.props.bold))).toEqual([false, false, true])
+    // หน้าดู task ไม่มีรายการและปุ่มของหน้าหลัก
+    expect(await ui.find({ type: 'Button', key: 'run:a1' })).toBeUndefined()
+    expect(await ui.find({ type: 'Button', key: 'master' })).toBeUndefined()
+
+    await ui.press({ key: 'back' })
+    expect(await ui.find({ type: 'Button', key: 'master' })).toBeDefined()
+    expect(await ui.find({ type: 'Button', key: 'run:a1' })).toBeDefined()
+    expect(await has('src/parser.ts')).toBe(false)
+    await ui.unmount()
+  }
+})
+
+test('ดูการทำงานของ task จาก Workflow: อ่านบทสนทนาไม่ได้ ใช้ขั้นตอนที่จดไว้แทน', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  let denied = 0
+  on('session.messages', () => {
+    denied++
+    return { value: { deny: 'workflow run' } } as never
+  })
+  on('turn.step', async function* (_, e) {
+    const first = e.index === 0
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: first ? 'เริ่มตรวจไฟล์' : 'ตรวจเสร็จแล้ว',
+      toolUses: first ? [{ name: 'Read', input: { file_path: '/repo/src/alpha.ts' } }] : [{ name: 'mcp__srv__lookup', input: { query: 'beta' } }],
+      stopReason: 'tool_use',
+      usage: null,
+    } as never
+  })
+  await started($, on, {})
+  await $.agent.spawn({
+    ...(spawnArgs('workflow-subagent', 'review:alpha') as object),
+    prompt: '<system-reminder>กฎลับ</system-reminder>ตรวจ alpha ให้ละเอียด',
+    workflow: { runId: 'wf_1', agentIndex: 1 },
+  } as never)
+  const step = async (index: number) => {
+    for await (const _ of $.turn.step({ turnId: 't', index, model: 'x', messageCount: 1, agentId: 'a1' } as never)) void _
+  }
+  await step(0)
+  await step(1)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const has = async (text: string | RegExp, type = 'Text') => (await ui.find({ type, text })) !== undefined
+  await ui.press({ key: 'run:a1' })
+  expect(denied > 0).toBe(true)
+  expect(await has('ตรวจ alpha ให้ละเอียด', 'Markdown')).toBe(true)
+  expect(await ui.find({ text: /กฎลับ/ })).toBeUndefined()
+  expect(await has('src/alpha.ts')).toBe(true)
+  // ขั้นล่าสุดยังรันอยู่ ขั้นก่อนหน้าจบแล้ว; ชื่อ mcp เหลือแค่ชื่อ tool
+  expect(await has('อ่านไฟล์')).toBe(true)
+  expect(await has(/^lookup$/)).toBe(true)
+  expect(await has('กำลังทำขั้นที่ 2')).toBe(true)
+  expect(await has('คำตอบ')).toBe(false)
+
+  // จบแล้วหน้าที่เปิดอยู่อัปเดตเอง
+  await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'ok', durationMs: 1000 } as never)
+  expect(await has(/^lookup$/)).toBe(true)
+  expect(await has(/กำลังทำ/)).toBe(false)
+  expect(await has('ทำไป 2 ขั้น')).toBe(true)
+  await ui.unmount()
+})
+
+test('task ที่จบแล้ว: หุบ/กาง และ clear ซ่อนจากรายการโดยยอดไม่เปลี่ยน แล้วกลับมาเมื่อทำต่อจนจบอีกรอบ', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use', usage: null } as never
+  })
+  const other = { agentId: 'z1', sessionId: 's2', role: 'light', type: 'x', description: 'งานอีก session', model: 'claude-haiku-5-5', background: false, startedAt: now, status: 'done', input: 7, output: 0, cacheRead: 0, cacheWrite: 0, turns: 1, durationMs: 1 }
+  const { store } = await started($, on, {}, { 'runs-2': [other] })
+  const done = (agentId: string) =>
+    $.turn.complete({ agentId, reason: 'answer', answer: 'ok', durationMs: 1000, usage: { model: 'claude-sonnet-5-6', input_tokens: 10_000, output_tokens: 0 } } as never)
+  const stored = (id: string) => (store.data['runs-2'] as Run[]).find(r => r.agentId === id)
+  await $.agent.spawn(spawnArgs('general-purpose', 'alpha parser'))
+  await $.agent.spawn(spawnArgs('general-purpose', 'beta docs'))
+  await done('a1')
+
+  // กางไว้ตั้งแต่แรก หุบได้ทั้งสอง surface
+  for (const surface of ['desktop', 'terminal'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const has = async (text: string | RegExp) => (await ui.find({ text })) !== undefined
+    const row = () => ui.find({ type: 'Button', key: 'run:a1' })
+    expect(await row()).toBeDefined()
+    expect(await has('task ที่จบแล้ว (1)')).toBe(false)
+    await ui.press({ key: 'ended' })
+    expect(await row()).toBeUndefined()
+    expect(await has('task ที่จบแล้ว (1)')).toBe(true)
+    expect(await ui.find({ type: 'Button', key: 'run:a2' })).toBeDefined()
+    await ui.press({ key: 'ended' })
+    expect(await row()).toBeDefined()
+    expect(await has('task ที่จบแล้ว (1)')).toBe(false)
+    await ui.unmount()
+  }
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const total = async () => (await ui.find({ type: 'Text', text: /^รวม .* tokens$/ }))?.text
+  expect(await total()).toBe('รวม 10k tokens')
+  const before = stored('a1')
+  await ui.press({ key: 'clear' })
+  expect(await ui.find({ type: 'Button', key: 'run:a1' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'clear' })).toBeUndefined()
+  expect(await ui.find({ text: /task ที่จบแล้ว/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'run:a2' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'กำลังทำ 1 task' })).toBeDefined()
+  expect(await total()).toBe('รวม 10k tokens')
+  // store: ซ่อนเฉพาะตัวที่จบของ session นี้ ยอดของมันและของ session อื่นอยู่ครบ
+  expect(stored('a1')).toEqual({ ...before!, cleared: true })
+  expect(stored('a2')?.cleared).toBeUndefined()
+  expect(stored('z1')).toEqual(other as never)
+  await ui.unmount()
+
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await again.find({ type: 'Button', key: 'run:a1' })).toBeUndefined()
+  expect(await again.find({ type: 'Button', key: 'run:a2' })).toBeDefined()
+  await again.unmount()
+
+  // ถูกเรียกให้ทำต่อ: กลับมาในรายการกำลังทำ และจบแล้วอยู่ในรายการที่จบ
+  const back = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  for await (const _ of $.turn.step({ turnId: 't2', index: 0, model: 'x', messageCount: 1, agentId: 'a1' } as never)) void _
+  expect(await back.find({ type: 'Text', text: 'กำลังทำ 2 task' })).toBeDefined()
+  await done('a1')
+  expect(await back.find({ type: 'Button', key: 'run:a1' })).toBeDefined()
+  expect(await back.find({ type: 'Text', text: 'task ที่จบแล้ว' })).toBeDefined()
+  expect(stored('a1')?.cleared).toBeUndefined()
+
+  // clear แล้วโหลด mod ใหม่: ยังซ่อนอยู่เพราะจดไว้ใน store
+  await back.press({ key: 'clear' })
+  await $.session.start({ cwd: '/tmp', source: 'startup' } as never)
+  await back.redraw()
+  expect(await back.find({ type: 'Button', key: 'run:a1' })).toBeUndefined()
+  expect(stored('a1')?.cleared).toBe(true)
+  await back.unmount()
+})
+
+test('ดูการทำงานของ task: task จบระหว่างที่กำลังอ่าน หน้าไม่ค้างข้อมูลเก่า', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  let isDone = false
+  on('session.messages', async (_, e) => {
+    const rows = isDone
+      ? [{ role: 'assistant', text: `คำตอบของ ${e.agentId}`, toolUses: [] }]
+      : [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 't1', tool: 'Bash', input: { command: 'npm test' } }] }]
+    await new Promise(r => setTimeout(r, 40))
+    return { value: rows } as never
+  })
+  await started($, on, {})
+  await $.agent.spawn(spawnArgs('general-purpose', 'alpha parser'))
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const finish = async () => {
+    await new Promise(r => setTimeout(r, 15))
+    isDone = true
+    await $.turn.complete({ agentId: 'a1', reason: 'answer', answer: 'ok', durationMs: 1000 } as never)
+  }
+  await Promise.all([ui.press({ key: 'run:a1' }), finish()])
+  expect(await ui.find({ type: 'Markdown', text: 'คำตอบของ a1' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /กำลังทำ|กำลังรอ/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'กำลังโหลด' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('ดูการทำงานของ task: ขั้นเยอะแสดงช่วงล่าสุดก่อน เลขขั้นไม่เริ่มใหม่ และเปิด Background tasks ของแอปได้', async ($, on) => {
+  const now = Date.now()
+  on('clock.now', () => ({ value: now }))
+  on('session.messages', () => ({
+    value: Array.from({ length: 60 }, (_, i) => ({
+      role: 'assistant',
+      text: '',
+      toolUses: i < 50 ? [] : [{ tool_use_id: `t${i}`, tool: 'Read', input: { file_path: `/r/f${i}.ts` }, text: 'ok' }],
+    })),
+  }) as never)
+  on('turn.step', async function* (_, e) {
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: Array.from({ length: 30 }, () => ({ name: 'Read', input: {} })), stopReason: 'tool_use', usage: null } as never
+  })
+  const calls: unknown[] = []
+  on('mcp.call', (_, e) => {
+    if (e.tool === 'show_pane') calls.push([e.server, e.args])
+    return { value: { content: [{ type: 'text', text: '{}' }], isError: false } } as never
+  })
+  await started($, on, {})
+  await $.agent.spawn(spawnArgs('general-purpose', 'alpha parser'))
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'x', messageCount: 1, agentId: 'a1' } as never)) void _
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'run:a1' })
+  const numbers = async () => (await ui.findAll({ type: 'Text', text: /^\d+$/ })).map(x => Number(x.text)).filter(n => n > 20)
+  // อ่านได้ 10 ขั้นหลังจากทั้งหมด 30 แสดง 6 ขั้นล่าสุด
+  expect(await numbers()).toEqual([25, 26, 27, 28, 29, 30])
+  expect(await ui.find({ type: 'Text', text: 'ทำแล้ว 30 ขั้น' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'กำลังรอโมเดลตอบ' })).toBeDefined()
+  await ui.press({ key: 'allSteps' })
+  expect((await numbers())[0]).toBe(21)
+  expect(await ui.find({ type: 'Text', text: /ขั้นที่ 1–20 เก่าเกินกว่าจะแสดง/ })).toBeDefined()
+  await ui.press({ key: 'appTasks' })
+  expect(calls).toEqual([['ccd_view', { pane: 'tasks' }]])
   await ui.unmount()
 })
